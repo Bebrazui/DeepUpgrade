@@ -340,6 +340,26 @@ async function main() {
     console.log('case statement & read builtin & array slicing & subshells');
     r = await out('(exit 3); echo "exit=$?"');
     check('subshell exit code and $?', r.ok && r.text.includes('exit=3'), r.text);
+
+    console.log('gzip & tar packaging');
+    r = await out(`
+echo "compressible payload line 1" > /t/raw.txt
+gzip /t/raw.txt
+test -f /t/raw.txt.gz
+gunzip -c /t/raw.txt.gz
+`);
+    check('gzip and gunzip', r.ok && r.text.includes('compressible payload line 1'), r.text);
+
+    r = await out(`
+mkdir -p /t/bundle
+echo "a" > /t/bundle/a.txt
+echo "b" > /t/bundle/b.txt
+tar -czf /t/bundle.tar.gz -C /t bundle
+mkdir -p /t/unpack
+tar -xzf /t/bundle.tar.gz -C /t/unpack
+cat /t/unpack/bundle/a.txt
+`);
+    check('tar -czf and tar -xzf', r.ok && r.text.trim() === 'a', r.text);
     r = await out(`
 case "beta" in
   alpha) echo "is alpha" ;;

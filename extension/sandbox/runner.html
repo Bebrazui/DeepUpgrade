@@ -1902,6 +1902,23 @@
       return null;
     }
 
+    async function vfsWriteBytesNorm(norm, bytes) {
+      if (norm === '/dev/null') return;
+      const parent = norm.split('/').slice(0, -1).join('/') || '/';
+      if (parent !== '/') {
+        const st = vfsStatNorm(parent);
+        if (!st || !st.isDir) {
+          const parts = parent.split('/').filter(Boolean);
+          let acc = '';
+          for (const part of parts) {
+            acc += '/' + part;
+            if (!vfsStatNorm(acc)) await opfs.makeDir(acc);
+          }
+        }
+      }
+      await opfs.writeFile(norm, bytes);
+    }
+
     function shellSplitTop(text, sep) {
       const out = [];
       let cur = '';
@@ -3297,6 +3314,229 @@
           return ok('');
         }
 
+        case 'gzip': {
+          let inputBytes = null;
+          let filename = null;
+          let decompress = args.includes('-d');
+          const nonFlags = args.filter((a) => !a.startsWith('-'));
+
+          if (nonFlags.length > 0) {
+            filename = nonFlags[0];
+            const p = shellResolvePath(state.cwd, filename);
+            inputBytes = vfsReadBytesNorm(p);
+            if (!inputBytes) return fail(`gzip: ${filename}: No such file or directory`);
+          } else if (io.stdin) {
+            inputBytes = new TextEncoder().encode(io.stdin);
+          } else {
+            return fail('gzip: compressed data not read from a terminal. Use -d to decompress.');
+          }
+
+          try {
+            const format = 'gzip';
+            const stream = new Blob([inputBytes]).stream();
+            const transform = decompress ? new DecompressionStream(format) : new CompressionStream(format);
+            const piped = stream.pipeThrough(transform);
+            const resBytes = new Uint8Array(await new Response(piped).arrayBuffer());
+
+            if (nonFlags.length > 0 && !args.includes('-c')) {
+              // file replacement mode
+              if (decompress) {
+                const outPath = shellResolvePath(state.cwd, filename.replace(/\.gz$/, ''));
+                await vfsWriteBytesNorm(outPath, resBytes);
+                await opfs.deleteFile(shellResolvePath(state.cwd, filename));
+              } else {
+                const outPath = shellResolvePath(state.cwd, filename + '.gz');
+                await vfsWriteBytesNorm(outPath, resBytes);
+                await opfs.deleteFile(shellResolvePath(state.cwd, filename));
+              }
+              return ok('');
+            }
+
+            if (decompress) {
+              const text = new TextDecoder('utf-8', { fatal: false }).decode(resBytes);
+              return ok(text);
+            } else {
+              return ok(new TextDecoder('latin1').decode(resBytes));
+            }
+          } catch (e) {
+            return fail(`gzip: ${e.message}`);
+          }
+        }
+
+        case 'gunzip': {
+          return shellExec('gzip', ['-d', ...args], io);
+        }
+
+        case 'tar': {
+          // Supports: tar -cf archive.tar file1 dir/
+          //           tar -xf archive.tar [-C target_dir]
+          //           tar -tf archive.tar
+          //           tar -czf archive.tar.gz ... / tar -xzf archive.tar.gz ...
+          let mode = 'list'; // 'create', 'extract', 'list'
+          let useGzip = false;
+          let tarFile = null;
+          let targetDir = state.cwd;
+          const files = [];
+
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '-C') {
+              targetDir = shellResolvePath(state.cwd, args[++i]);
+            } else if (a.startsWith('-C')) {
+              targetDir = shellResolvePath(state.cwd, a.slice(2));
+            } else if (a.startsWith('-')) {
+              if (a.includes('c')) mode = 'create';
+              if (a.includes('x')) mode = 'extract';
+              if (a.includes('t')) mode = 'list';
+              if (a.includes('z')) useGzip = true;
+              if (a.includes('f')) {
+                tarFile = args[++i];
+              }
+            } else if (!tarFile) {
+              tarFile = a;
+            } else {
+              files.push(a);
+            }
+          }
+
+          if (tarFile && tarFile.endsWith('.gz') || tarFile && tarFile.endsWith('.tgz')) {
+            useGzip = true;
+          }
+
+          if (mode === 'create') {
+            if (!tarFile) return fail('tar: option requires an argument -- f');
+            const entries = [];
+            const baseDir = targetDir || state.cwd;
+            for (const f of files) {
+              const abs = shellResolvePath(baseDir, f);
+              for (const [p, item] of opfs.files.entries()) {
+                if (p === abs || p.startsWith(abs === '/' ? '/' : abs + '/')) {
+                  if (!item.isDir) {
+                    const bytes = vfsReadBytesNorm(p);
+                    if (bytes) {
+                      const rel = p === abs ? f : (f + '/' + p.slice(abs.length + 1)).replace(/^\.\//, '');
+                      entries.push({ name: rel.replace(/^\//, ''), data: bytes });
+                    }
+                  }
+                }
+              }
+            }
+
+            // Create USTAR archive
+            let totalBlocks = 0;
+            for (const e of entries) {
+              totalBlocks += 1 + Math.ceil(e.data.length / 512);
+            }
+            totalBlocks += 2; // two null blocks at EOF
+            const outBuf = new Uint8Array(totalBlocks * 512);
+            let offset = 0;
+
+            for (const e of entries) {
+              // Write 512-byte header
+              const hdr = outBuf.subarray(offset, offset + 512);
+              const nameBytes = new TextEncoder().encode(e.name);
+              hdr.set(nameBytes.slice(0, 100), 0);
+              // Mode: 0000644
+              hdr.set(new TextEncoder().encode('0000644\0'), 100);
+              // Uid/Gid
+              hdr.set(new TextEncoder().encode('0001750\0'), 108);
+              hdr.set(new TextEncoder().encode('0001750\0'), 116);
+              // Size (octal 11 chars + space/null)
+              const sizeStr = e.data.length.toString(8).padStart(11, '0') + ' ';
+              hdr.set(new TextEncoder().encode(sizeStr), 124);
+              // mtime
+              const mtimeStr = Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + ' ';
+              hdr.set(new TextEncoder().encode(mtimeStr), 136);
+              // Type flag: '0' = regular file
+              hdr[156] = 48; // '0'
+              // Ustar magic
+              hdr.set(new TextEncoder().encode('ustar  \0'), 257);
+
+              // Checksum calculation (treat checksum field 148..156 as spaces)
+              for (let k = 148; k < 156; k++) hdr[k] = 32;
+              let chk = 0;
+              for (let k = 0; k < 512; k++) chk += hdr[k];
+              const chkStr = chk.toString(8).padStart(6, '0') + '\0 ';
+              hdr.set(new TextEncoder().encode(chkStr), 148);
+
+              offset += 512;
+              outBuf.set(e.data, offset);
+              offset += Math.ceil(e.data.length / 512) * 512;
+            }
+
+            let finalArchive = outBuf;
+            if (useGzip) {
+              const stream = new Blob([outBuf]).stream().pipeThrough(new CompressionStream('gzip'));
+              finalArchive = new Uint8Array(await new Response(stream).arrayBuffer());
+            }
+
+            await vfsWriteBytesNorm(shellResolvePath(state.cwd, tarFile), finalArchive);
+            return ok('');
+          }
+
+          if (mode === 'extract' || mode === 'list') {
+            if (!tarFile) return fail('tar: option requires an argument -- f');
+            const tarPath = shellResolvePath(state.cwd, tarFile);
+            let bytes = vfsReadBytesNorm(tarPath);
+            if (!bytes) return fail(`tar: ${tarFile}: Cannot open: No such file or directory`);
+
+            if (useGzip || (bytes[0] === 0x1f && bytes[1] === 0x8b)) {
+              try {
+                const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+                bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+              } catch (e) {
+                return fail(`tar: decompression failed: ${e.message}`);
+              }
+            }
+
+            const listing = [];
+            let ptr = 0;
+            while (ptr + 512 <= bytes.length) {
+              // Check for null block
+              let isNull = true;
+              for (let k = 0; k < 512; k++) {
+                if (bytes[ptr + k] !== 0) { isNull = false; break; }
+              }
+              if (isNull) break;
+
+              let name = '';
+              for (let k = 0; k < 100 && bytes[ptr + k] !== 0; k++) {
+                name += String.fromCharCode(bytes[ptr + k]);
+              }
+
+              let sizeOct = '';
+              for (let k = 124; k < 136 && bytes[ptr + k] !== 0 && bytes[ptr + k] !== 32; k++) {
+                sizeOct += String.fromCharCode(bytes[ptr + k]);
+              }
+              const size = parseInt(sizeOct, 8) || 0;
+              const typeFlag = String.fromCharCode(bytes[ptr + 156] || 48);
+
+              ptr += 512;
+              if (name) {
+                listing.push(name);
+                if (mode === 'extract') {
+                  const outPath = shellResolvePath(targetDir, name);
+                  if (typeFlag === '5' || name.endsWith('/')) {
+                    // directory
+                    await opfs.makeDir(outPath);
+                  } else {
+                    const data = bytes.subarray(ptr, ptr + size);
+                    await vfsWriteBytesNorm(outPath, data);
+                  }
+                }
+              }
+              ptr += Math.ceil(size / 512) * 512;
+            }
+
+            if (mode === 'list') {
+              return ok(listing.join('\n'));
+            }
+            return ok('');
+          }
+
+          return fail('tar: specify -c, -x, or -t');
+        }
+
         default:
           return fail(`${name}: command not found`, 127);
       }
@@ -3312,7 +3552,7 @@
       'diff', 'git', 'true', 'false', 'exit', ':',
       // extended toolset
       'jq', 'awk', 'cut', 'base64', 'sha256sum', 'xxd', 'stat', 'du', 'df', 'nl',
-      'tee', 'xargs', 'wget', 'read',
+      'tee', 'xargs', 'wget', 'read', 'gzip', 'gunzip', 'tar',
       // control flow & declarations
       'return', 'break', 'continue', 'declare', 'local'
     ]);
