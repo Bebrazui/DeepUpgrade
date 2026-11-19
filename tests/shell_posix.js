@@ -337,6 +337,34 @@ async function main() {
     r = await out(fullAdvancedScript);
     check('full advanced bash script executes cleanly', r.ok && r.text.includes('glob-match OK') && r.text.includes('logic OK') && r.text.includes('count=3 second=two') && r.text.includes('after-append=one two three four') && r.text.includes('m[a]=1') && r.text.includes('0 1 2') && r.text.includes('len=11') && r.text.includes('sub=World') && r.text.includes('upper=HELLO WORLD') && r.text.includes('replace=Hello Bash') && r.text.includes('in=inner\nout=outer'), r.text);
 
+    console.log('case statement & read builtin & array slicing');
+    r = await out(`
+case "beta" in
+  alpha) echo "is alpha" ;;
+  bet*) echo "matched prefix" ;;
+  *) echo "other" ;;
+esac
+`);
+    check('case branch matched', r.ok && r.text.trim() === 'matched prefix', r.text);
+
+    r = await out(`
+printf "line1\\nline2\\nline3\\n" > /t/lines.txt
+res=""
+while IFS= read -r l; do
+  res="\${res}:\${l}"
+done < /t/lines.txt
+echo "$res"
+`);
+    check('while read -r line iterates lines', r.ok && r.text.trim() === ':line1:line2:line3', r.text);
+
+    r = await out(`
+items=(zero one two three four)
+echo "\${items[@]:1:3}"
+items+=(five)
+echo "\${items[@]:4}"
+`);
+    check('array slicing and append', r.ok && r.text.includes('one two three') && r.text.includes('four five'), r.text);
+
     console.log('errors');
     r = await out('cat /nope/missing.txt');
     check('missing file fails with status', !r.ok && /No such file/.test(r.text), r.text);

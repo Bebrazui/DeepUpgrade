@@ -760,7 +760,7 @@
     // This is a real (small) POSIX shell: lexer -> parser -> executor over the
     // one shared VFS.
 
-    const SHELL_OPS = ['&&', '||', '2>>', '2>&1', '2>', '&>', '>>', '<<<', '<<-', '<<', '>', '<', '|', ';', '&', '()', '(', ')'];
+    const SHELL_OPS = ['&&', '||', ';;', '2>>', '2>&1', '2>', '&>', '>>', '<<<', '<<-', '<<', '>', '<', '|', ';', '&', '()', '(', ')'];
 
     function shellState() {
       if (!window.__DU_SHELL_STATE) {
@@ -1246,6 +1246,53 @@
           return { type: 'extended_test', tokens: exprTokens, redirs };
         }
 
+        // 2c. case word in pat1) body ;; pat2) body ;; esac
+        if (peekWord('case')) {
+          i++;
+          const wordToken = tokens[i++];
+          skipSeparators();
+          matchWord('in');
+          const clauses = [];
+          while (i < tokens.length) {
+            skipSeparators();
+            while (peekOp(';;')) i++;
+            skipSeparators();
+            if (peekWord('esac')) break;
+
+            if (peekOp('(')) i++; // optional opening paren
+
+            const patterns = [];
+            while (i < tokens.length) {
+              const tok = tokens[i++];
+              if (!tok) break;
+              if (tok.type === 'word') {
+                patterns.push(tok.raw);
+              } else if (tok.type === 'op' && tok.value === '|') {
+                continue;
+              } else if (tok.type === 'op' && tok.value === ')') {
+                break;
+              }
+            }
+
+            const bodyList = [];
+            while (i < tokens.length) {
+              skipSeparators();
+              if (peekOp(';;') || peekWord('esac')) break;
+              const prevI = i;
+              const cmd = parseAndOr();
+              if (i === prevI) i++;
+              else bodyList.push(cmd);
+            }
+
+            clauses.push({ patterns, body: bodyList });
+            if (peekOp(';;')) i++;
+            skipSeparators();
+          }
+          matchWord('esac');
+          const redirs = parseRedirs();
+          return { type: 'case', word: wordToken, clauses, redirs };
+        }
+
         // 3a. C-style for loop: for ((i=0; i<3; i++)); do body; done
         if (peekWord('for') && tokens[i + 1] && tokens[i + 1].type === 'op' && tokens[i + 1].value === '(' &&
             tokens[i + 2] && tokens[i + 2].type === 'op' && tokens[i + 2].value === '(') {
@@ -1518,7 +1565,20 @@
         return isAll ? val.replaceAll(pat, rep) : val.replace(pat, rep);
       }
 
-      // 8. Standard variable lookup with fallback ${VAR:-default}
+      // 8. Array slice: ${arr[@]:offset:length} or ${arr[*]:offset:length}
+      const arrSlice = /^([A-Za-z_][A-Za-z0-9_]*)\[[@*]\]:(\d+)(?::(\d+))?$/.exec(spec);
+      if (arrSlice) {
+        const arr = state.arrays && state.arrays.get(arrSlice[1]);
+        if (arr) {
+          const off = parseInt(arrSlice[2], 10);
+          const len = arrSlice[3] !== undefined ? parseInt(arrSlice[3], 10) : undefined;
+          const slice = len !== undefined ? arr.slice(off, off + len) : arr.slice(off);
+          return slice.join(' ');
+        }
+        return '';
+      }
+
+      // 9. Standard variable lookup with fallback ${VAR:-default}
       const m = /^([A-Za-z_0-9#@*]+)(:?-)(.*)$/.exec(spec);
       const name = m ? m[1] : spec;
       const fallback = m ? m[3] : null;
@@ -3182,6 +3242,46 @@
           return ok('');
         }
 
+        case 'read': {
+          let line = null;
+          if (state.__stdinStream && Array.isArray(state.__stdinStream)) {
+            if (state.__stdinIndex < state.__stdinStream.length) {
+              line = state.__stdinStream[state.__stdinIndex++];
+            }
+          } else if (typeof io.stdin === 'string' && io.stdin.length > 0) {
+            state.__stdinStream = io.stdin.split('\n');
+            state.__stdinIndex = 0;
+            line = state.__stdinStream[state.__stdinIndex++];
+          }
+
+          if (line === null) {
+            return fail('', 1); // EOF
+          }
+
+          const vars = args.filter((a) => !a.startsWith('-'));
+          if (vars.length === 0) vars.push('REPLY');
+
+          const ifs = state.env.IFS !== undefined ? state.env.IFS : ' \t\n';
+          let tokens = [];
+          if (!ifs) {
+            tokens = [line];
+          } else {
+            const re = new RegExp('[' + ifs.replace(/[-\\^$*+?.()|[\]{}]/g, '\\$&') + ']+');
+            tokens = line.split(re);
+          }
+
+          for (let vi = 0; vi < vars.length; vi++) {
+            const vname = vars[vi];
+            if (vi === vars.length - 1) {
+              state.env[vname] = tokens.slice(vi).join(ifs[0] || ' ');
+            } else {
+              state.env[vname] = tokens[vi] ?? '';
+            }
+          }
+
+          return ok('');
+        }
+
         default:
           return fail(`${name}: command not found`, 127);
       }
@@ -3197,7 +3297,7 @@
       'diff', 'git', 'true', 'false', 'exit', ':',
       // extended toolset
       'jq', 'awk', 'cut', 'base64', 'sha256sum', 'xxd', 'stat', 'du', 'df', 'nl',
-      'tee', 'xargs', 'wget',
+      'tee', 'xargs', 'wget', 'read',
       // control flow & declarations
       'return', 'break', 'continue', 'declare', 'local'
     ]);
@@ -3358,6 +3458,29 @@
         if (!executed && command.elseBody) {
           result = await shellRunCompoundList(command.elseBody, io);
         }
+      } else if (command.type === 'case') {
+        let out = '';
+        let err = '';
+        let status = 0;
+        const expandedWord = (await shellExpandWord(command.word, state, io.depth)).join(' ');
+        for (const clause of command.clauses) {
+          let matched = false;
+          for (const pat of clause.patterns) {
+            const re = globToRegExp(pat);
+            if (re.test(expandedWord)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) {
+            const bodyRes = await shellRunCompoundList(clause.body, io);
+            out = bodyRes.stdout;
+            err = bodyRes.stderr;
+            status = bodyRes.status;
+            break;
+          }
+        }
+        result = { stdout: out, stderr: err, status };
       } else if (command.type === 'for_arith') {
         let out = '';
         let err = '';
@@ -3408,32 +3531,45 @@
         let out = '';
         let err = '';
         let status = 0;
-        while (true) {
-          if (state.exit !== null || state.returnSignal !== null) break;
-          const testRes = await shellRunCompoundList(command.test, io);
-          out += testRes.stdout;
-          err += testRes.stderr;
-          if (state.exit !== null || state.returnSignal !== null) { status = testRes.status; break; }
+        const outerStream = state.__stdinStream;
+        if (!outerStream && input) {
+          const raw = input.endsWith('\n') ? input.slice(0, -1) : input;
+          state.__stdinStream = raw.split('\n');
+          state.__stdinIndex = 0;
+        }
+        try {
+          while (true) {
+            if (state.exit !== null || state.returnSignal !== null) break;
+            const testRes = await shellRunCompoundList(command.test, io);
+            out += testRes.stdout;
+            err += testRes.stderr;
+            if (state.exit !== null || state.returnSignal !== null) { status = testRes.status; break; }
 
-          const cond = (command.type === 'while') ? (testRes.status === 0) : (testRes.status !== 0);
-          if (!cond) break;
+            const cond = (command.type === 'while') ? (testRes.status === 0) : (testRes.status !== 0);
+            if (!cond) break;
 
-          const bodyRes = await shellRunCompoundList(command.body, io);
-          out += bodyRes.stdout;
-          err += bodyRes.stderr;
-          status = bodyRes.status;
+            const bodyRes = await shellRunCompoundList(command.body, io);
+            out += bodyRes.stdout;
+            err += bodyRes.stderr;
+            status = bodyRes.status;
 
-          if (state.loopSignal) {
-            const sig = state.loopSignal;
-            if (sig.type === 'continue') {
-              sig.count--;
-              if (sig.count <= 0) { state.loopSignal = null; continue; }
-              break;
-            } else if (sig.type === 'break') {
-              sig.count--;
-              if (sig.count <= 0) { state.loopSignal = null; }
-              break;
+            if (state.loopSignal) {
+              const sig = state.loopSignal;
+              if (sig.type === 'continue') {
+                sig.count--;
+                if (sig.count <= 0) { state.loopSignal = null; continue; }
+                break;
+              } else if (sig.type === 'break') {
+                sig.count--;
+                if (sig.count <= 0) { state.loopSignal = null; }
+                break;
+              }
             }
+          }
+        } finally {
+          if (!outerStream) {
+            delete state.__stdinStream;
+            delete state.__stdinIndex;
           }
         }
         result = { stdout: out, stderr: err, status };
