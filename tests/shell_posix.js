@@ -337,7 +337,9 @@ async function main() {
     r = await out(fullAdvancedScript);
     check('full advanced bash script executes cleanly', r.ok && r.text.includes('glob-match OK') && r.text.includes('logic OK') && r.text.includes('count=3 second=two') && r.text.includes('after-append=one two three four') && r.text.includes('m[a]=1') && r.text.includes('0 1 2') && r.text.includes('len=11') && r.text.includes('sub=World') && r.text.includes('upper=HELLO WORLD') && r.text.includes('replace=Hello Bash') && r.text.includes('in=inner\nout=outer'), r.text);
 
-    console.log('case statement & read builtin & array slicing');
+    console.log('case statement & read builtin & array slicing & subshells');
+    r = await out('(exit 3); echo "exit=$?"');
+    check('subshell exit code and $?', r.ok && r.text.includes('exit=3'), r.text);
     r = await out(`
 case "beta" in
   alpha) echo "is alpha" ;;

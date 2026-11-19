@@ -4125,10 +4125,14 @@ function climbToCallHost(el, msg, marker) {
 /** Hide the raw markup of an inline tool call (it is replaced by the tool card). */
 function hideInlineCallRegion(startEl) {
   if (!startEl) return;
+  // NEVER hide the whole message root (.ds-markdown)
+  if (startEl.classList && startEl.classList.contains('ds-markdown')) return;
+
   startEl.style.setProperty('display', 'none', 'important');
   let sib = startEl.nextElementSibling;
   let guard = 0;
   while (sib && guard++ < 12) {
+    if (sib.classList && sib.classList.contains('ds-markdown')) break;
     const text = (sib.textContent || '').trim();
     const looksLikeCall = /"tool"\s*:/.test(text) || /DSML/i.test(text) || /parameter\s+name=/.test(text);
     if (!looksLikeCall && text !== '') break;
@@ -4164,9 +4168,27 @@ function collectInlineToolCalls() {
     const marker = isDsml ? 'DSML' : '"tool"';
 
     let el = findDeepestElementWith(msg, needle);
-    if (!el) el = msg;
+    if (!el) {
+      // Create a dedicated inline host at the end of the message so msg is NEVER hidden!
+      let host = msg.querySelector('.du-inline-tool-host');
+      if (!host) {
+        host = document.createElement('div');
+        host.className = 'du-inline-tool-host';
+        msg.appendChild(host);
+      }
+      el = host;
+    }
     if (el.closest('.md-code-block') || el.tagName.toLowerCase() === 'pre') return; // handled by the fenced path
     el = climbToCallHost(el, msg, marker);
+    if (el === msg) {
+      let host = msg.querySelector('.du-inline-tool-host');
+      if (!host) {
+        host = document.createElement('div');
+        host.className = 'du-inline-tool-host';
+        msg.appendChild(host);
+      }
+      el = host;
+    }
     if (el.hasAttribute('data-du-rendered') || el.hasAttribute('data-du-widget-attached')) return;
 
     // Synchronously flag both element and message to prevent duplicate enqueueing
@@ -4766,15 +4788,17 @@ function extractPartialToolMeta(codeText) {
 }
 
 function renderOpenCode1to1(originalPre, toolObj) {
-  const targetToReplace = originalPre.closest('.md-code-block') || originalPre;
+  const isMsgRoot = originalPre.classList && originalPre.classList.contains('ds-markdown');
+  const targetToReplace = isMsgRoot ? originalPre : (originalPre.closest('.md-code-block') || originalPre);
   targetToReplace.setAttribute('data-du-widget-attached', 'true');
 
   let root = originalPre.__duStreamWidget || targetToReplace.__duStreamWidget;
   if (root && !root.isConnected) root = null;
 
   // Check if a tool root already exists in parent or following sibling
-  if (!root && targetToReplace.parentNode) {
-    const existing = targetToReplace.parentNode.querySelector(':scope > .opencode-tool-root');
+  const insertParent = isMsgRoot ? targetToReplace : targetToReplace.parentNode;
+  if (!root && insertParent) {
+    const existing = insertParent.querySelector(':scope > .opencode-tool-root');
     if (existing) root = existing;
   }
 
@@ -4783,13 +4807,15 @@ function renderOpenCode1to1(originalPre, toolObj) {
     root.removeAttribute('data-du-streaming');
   } else {
     root = createToolCard();
-    if (targetToReplace.parentNode) targetToReplace.parentNode.appendChild(root);
+    if (insertParent) insertParent.appendChild(root);
   }
 
   applyToolCardContent(root, toolObj, false);
 
-  // The finished card replaces the raw JSON block.
-  targetToReplace.style.setProperty('display', 'none', 'important');
+  // The finished card replaces the raw JSON block (NEVER hide .ds-markdown root)
+  if (!isMsgRoot) {
+    targetToReplace.style.setProperty('display', 'none', 'important');
+  }
   root.__duBlock = targetToReplace;
   targetToReplace.__duWidget = root;
   hideNativeToolActions(root);
