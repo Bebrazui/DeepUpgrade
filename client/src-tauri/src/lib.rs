@@ -12,8 +12,10 @@ use agent::ToolExecutionResult;
 use browser_session::{BrowserManager, BrowserStatusPayload, SendResult};
 use browsers::InstalledBrowser;
 use chats::{
-    compose_outgoing_prompt, create_chat_thread, export_chat_markdown, load_data, save_data,
-    title_from_prompt, touch_message, AgentSkill, ChatThread, ClientData, PromptPreset,
+    compose_outgoing_prompt, create_chat_thread, delete_chat_file, delete_preset_file,
+    delete_skill_file, export_chat_markdown, load_data, save_chat_thread, save_data,
+    save_preset_file, save_skill_file, save_user_memory_file, sync_disk_assets, title_from_prompt,
+    toggle_skill_file, touch_message, AgentSkill, ChatThread, ClientData, PromptPreset,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -39,6 +41,7 @@ struct BootstrapPayload {
 async fn app_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let accounts = accounts::list_accounts()?;
     let mut data = state.data.lock().await;
+    sync_disk_assets(&mut data);
     if data.active_account_id.is_none() {
         data.active_account_id = accounts.first().map(|a| a.id.clone());
         let _ = save_data(&data);
@@ -253,6 +256,7 @@ async fn create_chat(
     let mut data = state.data.lock().await;
     data.active_chat_id = Some(chat.id.clone());
     data.chats.insert(0, chat.clone());
+    save_chat_thread(&chat)?;
     save_data(&data)?;
     Ok(chat)
 }
@@ -317,7 +321,7 @@ async fn update_chat_meta(
     }
     chat.updated_at = accounts::now_iso();
     let updated = chat.clone();
-    save_data(&data)?;
+    save_chat_thread(&updated)?;
     Ok(updated)
 }
 
@@ -342,6 +346,7 @@ struct ExecuteToolResponse {
     result: ToolExecutionResult,
     user_memory: String,
     skills: Vec<AgentSkill>,
+    presets: Vec<PromptPreset>,
 }
 
 fn today_ymd() -> String {
@@ -459,7 +464,7 @@ async fn run_single_subagent(
         } else {
             data.chats.insert(0, sub.clone());
         }
-        let _ = save_data(&data);
+        let _ = save_chat_thread(&sub);
         (
             parent.account_id,
             parent.workspace_dir,
@@ -549,7 +554,7 @@ async fn run_single_subagent(
                 chat.messages.push(assistant_msg);
                 chat.updated_at = accounts::now_iso();
                 let snap = chat.clone();
-                let _ = save_data(&data);
+                let _ = save_chat_thread(&snap);
                 let _ = app.emit("chat:updated", snap);
             }
         }
@@ -595,7 +600,7 @@ async fn run_single_subagent(
                         msg.tool_events.push(tool_res);
                     }
                     let snap = chat.clone();
-                    let _ = save_data(&data);
+                    let _ = save_chat_thread(&snap);
                     let _ = app.emit("chat:updated", snap);
                 }
             }
@@ -613,7 +618,7 @@ async fn run_single_subagent(
             if let Some(chat) = data.chats.iter_mut().find(|c| c.id == sub_chat.id) {
                 chat.messages.push(touch_message("user", &tool_reply, "", true));
                 let snap = chat.clone();
-                let _ = save_data(&data);
+                let _ = save_chat_thread(&snap);
                 let _ = app.emit("chat:updated", snap);
             }
         }
@@ -696,7 +701,7 @@ async fn execute_agent_tool(
                         c.agent_directive_sent = false;
                     }
                 }
-                let _ = save_data(&data);
+                let _ = save_user_memory_file(&data.user_memory);
                 ToolExecutionResult {
                     ok: true,
                     tool: "memory".to_string(),
@@ -724,7 +729,7 @@ async fn execute_agent_tool(
                         c.agent_directive_sent = false;
                     }
                 }
-                let _ = save_data(&data);
+                let _ = save_user_memory_file(&data.user_memory);
                 ToolExecutionResult {
                     ok: true,
                     tool: "memory".to_string(),
@@ -763,7 +768,7 @@ async fn execute_agent_tool(
                             c.agent_directive_sent = false;
                         }
                     }
-                    let _ = save_data(&data);
+                    let _ = save_user_memory_file(&data.user_memory);
                 }
                 ToolExecutionResult {
                     ok: true,
@@ -773,80 +778,6 @@ async fn execute_agent_tool(
                     summary: fact.clone(),
                     detail: format!("+ {fact}"),
                     output_for_model: format!("Факт сохранён в долговременную память:\n\"{fact}\""),
-                    adds: Some(1),
-                    dels: Some(0),
-                    range: None,
-                }
-            }
-        }
-        "install_skill" | "add_skill" => {
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Новый скилл")
-                .trim()
-                .to_string();
-            let desc = args
-                .get("desc")
-                .or_else(|| args.get("description"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let prompt = args
-                .get("prompt")
-                .or_else(|| args.get("instructions"))
-                .or_else(|| args.get("content"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if prompt.is_empty() {
-                ToolExecutionResult {
-                    ok: false,
-                    tool: "install_skill".to_string(),
-                    kind: "file".to_string(),
-                    title: "Ошибка установки скилла".to_string(),
-                    summary: "Пустая инструкция prompt".to_string(),
-                    detail: "Параметр prompt обязателен.".to_string(),
-                    output_for_model: "Ошибка: передайте непустой prompt для install_skill.".to_string(),
-                    adds: None,
-                    dels: None,
-                    range: None,
-                }
-            } else {
-                let mut data = state.data.lock().await;
-                let existing = data
-                    .skills
-                    .iter_mut()
-                    .find(|s| s.name.trim().eq_ignore_ascii_case(&name));
-                if let Some(sk) = existing {
-                    sk.desc = desc.clone();
-                    sk.prompt = prompt.clone();
-                    sk.enabled = true;
-                } else {
-                    data.skills.push(AgentSkill {
-                        id: chats::new_id("skill"),
-                        name: name.clone(),
-                        desc: desc.clone(),
-                        prompt: prompt.clone(),
-                        enabled: true,
-                    });
-                }
-                for c in &mut data.chats {
-                    if c.id != chat_id {
-                        c.agent_directive_sent = false;
-                    }
-                }
-                let _ = save_data(&data);
-                ToolExecutionResult {
-                    ok: true,
-                    tool: "install_skill".to_string(),
-                    kind: "file".to_string(),
-                    title: format!("Установлен скилл: {name}"),
-                    summary: if desc.is_empty() { "Добавлен в реестр".to_string() } else { desc },
-                    detail: prompt,
-                    output_for_model: format!("Скилл '{name}' установлен и активирован для следующих чатов."),
                     adds: Some(1),
                     dels: Some(0),
                     range: None,
@@ -999,13 +930,22 @@ async fn execute_agent_tool(
         };
         if let Some(msg) = target_msg {
             msg.tool_events.push(result.clone());
-            let _ = save_data(&data);
+        }
+        let chat_snap = chat.clone();
+        let _ = save_chat_thread(&chat_snap);
+    }
+    if sync_disk_assets(&mut data) {
+        for c in &mut data.chats {
+            if c.id != chat_id {
+                c.agent_directive_sent = false;
+            }
         }
     }
     Ok(ExecuteToolResponse {
         result,
         user_memory: data.user_memory.clone(),
         skills: data.skills.clone(),
+        presets: data.presets.clone(),
     })
 }
 
@@ -1013,6 +953,7 @@ async fn execute_agent_tool(
 async fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<Option<String>, String> {
     let mut data = state.data.lock().await;
     data.chats.retain(|c| c.id != chat_id);
+    delete_chat_file(&chat_id);
     if data.active_chat_id.as_deref() == Some(chat_id.as_str()) {
         data.active_chat_id = data.chats.first().map(|c| c.id.clone());
     }
@@ -1023,82 +964,67 @@ async fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<Opti
 
 #[tauri::command]
 async fn save_preset(state: State<'_, AppState>, preset: PromptPreset) -> Result<Vec<PromptPreset>, String> {
+    let saved = save_preset_file(&preset)?;
     let mut data = state.data.lock().await;
-    if let Some(existing) = data.presets.iter_mut().find(|p| p.id == preset.id) {
-        existing.name = preset.name;
-        existing.system_prompt = preset.system_prompt;
+    if let Some(existing) = data.presets.iter_mut().find(|p| p.id == saved.id) {
+        *existing = saved;
     } else {
-        let id = if preset.id.trim().is_empty() {
-            chats::new_id("preset")
-        } else {
-            preset.id
-        };
-        data.presets.push(PromptPreset {
-            id,
-            name: preset.name,
-            system_prompt: preset.system_prompt,
-        });
+        data.presets.push(saved);
     }
-    let out = data.presets.clone();
-    save_data(&data)?;
-    Ok(out)
+    sync_disk_assets(&mut data);
+    Ok(data.presets.clone())
 }
 
 #[tauri::command]
 async fn delete_preset(state: State<'_, AppState>, preset_id: String) -> Result<Vec<PromptPreset>, String> {
+    delete_preset_file(&preset_id);
     let mut data = state.data.lock().await;
     data.presets.retain(|p| p.id != preset_id);
     for chat in &mut data.chats {
         if chat.preset_id.as_deref() == Some(preset_id.as_str()) {
             chat.preset_id = None;
+            let _ = save_chat_thread(chat);
         }
     }
-    let out = data.presets.clone();
-    save_data(&data)?;
-    Ok(out)
+    sync_disk_assets(&mut data);
+    Ok(data.presets.clone())
 }
 
 #[tauri::command]
 async fn save_user_memory(state: State<'_, AppState>, memory: String) -> Result<String, String> {
+    save_user_memory_file(&memory)?;
     let mut data = state.data.lock().await;
     data.user_memory = memory.trim().to_string();
     for c in &mut data.chats {
         c.agent_directive_sent = false;
     }
-    let out = data.user_memory.clone();
-    save_data(&data)?;
-    Ok(out)
+    Ok(data.user_memory.clone())
 }
 
 #[tauri::command]
 async fn save_agent_skill(state: State<'_, AppState>, skill: AgentSkill) -> Result<Vec<AgentSkill>, String> {
-    let mut data = state.data.lock().await;
     let name = skill.name.trim().to_string();
     let desc = skill.desc.trim().to_string();
     let prompt = skill.prompt.trim().to_string();
     if name.is_empty() || prompt.is_empty() {
         return Err("Название и инструкция скилла не могут быть пустыми.".to_string());
     }
-    if let Some(existing) = data.skills.iter_mut().find(|s| s.id == skill.id && !skill.id.trim().is_empty()) {
-        existing.name = name;
-        existing.desc = desc;
-        existing.prompt = prompt;
-        existing.enabled = skill.enabled;
-    } else {
-        data.skills.push(AgentSkill {
-            id: chats::new_id("skill"),
-            name,
-            desc,
-            prompt,
-            enabled: skill.enabled,
-        });
+    let saved = save_skill_file(&AgentSkill {
+        id: skill.id,
+        name,
+        desc,
+        prompt,
+        enabled: skill.enabled,
+    })?;
+    let mut data = state.data.lock().await;
+    sync_disk_assets(&mut data);
+    if !data.skills.iter().any(|s| s.id == saved.id) {
+        data.skills.push(saved);
     }
     for c in &mut data.chats {
         c.agent_directive_sent = false;
     }
-    let out = data.skills.clone();
-    save_data(&data)?;
-    Ok(out)
+    Ok(data.skills.clone())
 }
 
 #[tauri::command]
@@ -1108,27 +1034,25 @@ async fn toggle_agent_skill(
     enabled: bool,
 ) -> Result<Vec<AgentSkill>, String> {
     let mut data = state.data.lock().await;
-    if let Some(sk) = data.skills.iter_mut().find(|s| s.id == skill_id) {
-        sk.enabled = enabled;
+    if let Some(sk) = data.skills.iter().find(|s| s.id == skill_id).cloned() {
+        toggle_skill_file(&sk, enabled)?;
     }
+    sync_disk_assets(&mut data);
     for c in &mut data.chats {
         c.agent_directive_sent = false;
     }
-    let out = data.skills.clone();
-    save_data(&data)?;
-    Ok(out)
+    Ok(data.skills.clone())
 }
 
 #[tauri::command]
 async fn delete_agent_skill(state: State<'_, AppState>, skill_id: String) -> Result<Vec<AgentSkill>, String> {
+    delete_skill_file(&skill_id);
     let mut data = state.data.lock().await;
-    data.skills.retain(|s| s.id != skill_id);
+    sync_disk_assets(&mut data);
     for c in &mut data.chats {
         c.agent_directive_sent = false;
     }
-    let out = data.skills.clone();
-    save_data(&data)?;
-    Ok(out)
+    Ok(data.skills.clone())
 }
 
 #[tauri::command]
@@ -1187,6 +1111,7 @@ async fn send_message(
 
     let (account_id, target_ds_session, outgoing_prompt, thinking, search, is_first_turn) = {
         let mut data = state.data.lock().await;
+        sync_disk_assets(&mut data);
         let presets = data.presets.clone();
         let skills = data.skills.clone();
         let user_memory = data.user_memory.clone();
@@ -1212,7 +1137,7 @@ async fn send_message(
             chat.search_enabled,
             is_first,
         );
-        save_data(&data)?;
+        save_chat_thread(chat)?;
         params
     };
 
@@ -1236,7 +1161,7 @@ async fn send_message(
             if let Some(chat) = data.chats.iter_mut().find(|c| c.id == chat_id) {
                 if chat.messages.last().map(|m| m.role == "user").unwrap_or(false) {
                     chat.messages.pop();
-                    let _ = save_data(&data);
+                    let _ = save_chat_thread(chat);
                 }
             }
             return Err(err);
@@ -1266,7 +1191,7 @@ async fn send_message(
         }
         chat.updated_at = accounts::now_iso();
         let cloned = chat.clone();
-        save_data(&data)?;
+        save_chat_thread(&cloned)?;
         cloned
     };
 
@@ -1283,7 +1208,7 @@ async fn send_message(
                     if let Some(chat) = data.chats.iter_mut().find(|c| c.id == cid) {
                         if chat.title != title {
                             chat.title = title.clone();
-                            let _ = save_data(&data);
+                            let _ = save_chat_thread(chat);
                             let _ = app_clone.emit("chat:title", ChatTitleEvent { chat_id: cid, title });
                         }
                     }

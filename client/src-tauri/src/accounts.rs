@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static LEGACY_MIGRATION: Once = Once::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,13 +75,88 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+fn app_data_base_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Ok(v) = env::var(var) {
+                if !v.trim().is_empty() {
+                    return PathBuf::from(v);
+                }
+            }
+        }
+        return home_dir();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return home_dir().join("Library").join("Application Support");
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(v) = env::var("XDG_DATA_HOME") {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+        home_dir().join(".local").join("share")
+    }
+}
+
+fn copy_dir_for_migration(src: &Path, dst: &Path) {
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), "LOCK" | "lockfile" | "SingletonLock") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_for_migration(&from, &to);
+        } else {
+            let _ = fs::copy(&from, &to);
+        }
+    }
+}
+
+fn migrate_legacy_root_once(target: &Path) {
+    LEGACY_MIGRATION.call_once(|| {
+        if target.join("accounts").exists()
+            || target.join("config.json").exists()
+            || target.join("Chats").exists()
+            || target.join("client-data.json").exists()
+        {
+            return;
+        }
+        let legacy = home_dir().join(".deepupgrade-web");
+        if !legacy.is_dir() {
+            return;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !target.exists() && fs::rename(&legacy, target).is_ok() {
+            return;
+        }
+        copy_dir_for_migration(&legacy, target);
+    });
+}
+
 pub fn root_dir() -> PathBuf {
     if let Ok(dir) = env::var("DU_WEB_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
-    home_dir().join(".deepupgrade-web")
+    let target = app_data_base_dir().join(".deepupgrade");
+    migrate_legacy_root_once(&target);
+    target
 }
 
 pub fn accounts_dir() -> Result<PathBuf, String> {
