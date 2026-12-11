@@ -3605,6 +3605,24 @@ function wireCaptchaEvents() {
   }, true);
 }
 
+/**
+ * Заставка запуска: логотип рисуется, потом плавно уходит, открывая приложение.
+ */
+const SPLASH_MIN_VISIBLE_MS = 900;
+const splashStartedAt = Date.now();
+
+function hideSplash() {
+  const splash = el('splash');
+  if (!splash || splash.dataset.hidden === '1') return;
+  splash.dataset.hidden = '1';
+  const elapsed = Date.now() - splashStartedAt;
+  const delay = Math.max(0, SPLASH_MIN_VISIBLE_MS - elapsed);
+  setTimeout(() => {
+    splash.classList.add('is-hidden');
+    setTimeout(() => splash.remove(), 600);
+  }, delay);
+}
+
 async function init() {
   initTheme();
   initAsciiBackground();
@@ -3701,10 +3719,14 @@ async function init() {
   }
   renderAll();
   maybeWarmup();
+  hideSplash();
 
   setInterval(() => {
     if (state.browserStatus?.running || state.streamingChatId) refreshStatus();
   }, 20000);
 }
 
-init();
+init().catch((err) => {
+  console.error('Не удалось запустить приложение:', err);
+  hideSplash();
+});
