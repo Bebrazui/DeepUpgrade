@@ -1,0 +1,17 @@
+[package]
+name = "deepupgrade-client"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform lightweight unofficial DeepSeek client"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "io-util"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"

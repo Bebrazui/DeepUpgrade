@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepUpgrade</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Боковая панель чатов">
+      <div class="sidebar-head" data-tauri-drag-region>
+        <span class="wordmark" data-tauri-drag-region>DeepUpgrade</span>
+        <button id="btn-new-chat" class="btn-icon" title="Новый чат (Ctrl+N)" aria-label="Новый чат">
+          <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+        </button>
+      </div>
+
+      <div class="sidebar-search">
+        <svg class="ico search-ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/></svg>
+        <input id="chat-search" type="text" placeholder="Поиск (Ctrl+K)" autocomplete="off" aria-label="Поиск по чатам" />
+      </div>
+
+      <div id="chat-list" class="chat-list" role="navigation" aria-label="История диалогов"></div>
+
+      <div class="sidebar-foot">
+        <button id="btn-open-accounts" class="btn-control account-btn" title="Аккаунты">
+          <span class="account-avatar" aria-hidden="true">
+            <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.3"/><path d="M3.5 13c.7-2 2.4-3 4.5-3s3.8 1 4.5 3"/></svg>
+          </span>
+          <span id="sidebar-account-label" class="truncate">Выбрать аккаунт</span>
+          <svg class="ico account-chevron" viewBox="0 0 16 16"><path d="m5.5 6.5 2.5-2.5 2.5 2.5M5.5 9.5 8 12l2.5-2.5"/></svg>
+        </button>
+        <button id="btn-toggle-theme" class="btn-icon" title="Переключить тему" aria-label="Переключить тему">
+          <span id="theme-icon-wrap" class="theme-icon-wrap" aria-hidden="true">
+            <svg class="ico icon-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.4M8 13.1v1.4M3.4 3.4l1 1M11.6 11.6l1 1M1.5 8h1.4M13.1 8h1.4M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+            <svg class="ico icon-moon" viewBox="0 0 16 16"><path d="M13 9.7A5.3 5.3 0 0 1 6.3 3a5.3 5.3 0 1 0 6.7 6.7z"/></svg>
+          </span>
+        </button>
+        <button id="btn-open-settings" class="btn-icon" title="Настройки" aria-label="Настройки">
+          <svg class="ico" viewBox="0 0 16 16"><path d="M6.8 2.2h2.4l.4 1.5a4.5 4.5 0 0 1 1.1.6l1.4-.6 1.2 2.1-1.1 1a4.5 4.5 0 0 1 0 1.2l1.1 1-1.2 2.1-1.4-.6a4.5 4.5 0 0 1-1.1.6l-.4 1.5H6.8l-.4-1.5a4.5 4.5 0 0 1-1.1-.6l-1.4.6-1.2-2.1 1.1-1a4.5 4.5 0 0 1 0-1.2l-1.1-1 1.2-2.1 1.4.6a4.5 4.5 0 0 1 1.1-.6z"/><circle cx="8" cy="8" r="1.8"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar" data-tauri-drag-region>
+        <div class="topbar-left" data-tauri-drag-region>
+          <div id="topbar-chat-title" class="topbar-title truncate" data-tauri-drag-region>Новый чат</div>
+        </div>
+        <div class="topbar-actions">
+          <div id="chat-more-picker" class="chat-more-picker">
+            <button id="btn-chat-menu" class="btn-icon" type="button" aria-haspopup="menu" aria-expanded="false" title="Стиль и действия чата" aria-label="Меню чата">
+              <svg class="ico" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <div id="chat-more-menu" class="chat-more-menu" data-open="false" role="menu" aria-label="Меню чата"></div>
+          </div>
+          <div class="win-controls">
+            <button id="btn-win-min" class="win-btn" title="Свернуть" aria-label="Свернуть">
+              <svg class="ico" viewBox="0 0 16 16"><line x1="3.5" y1="8.5" x2="12.5" y2="8.5"/></svg>
+            </button>
+            <button id="btn-win-max" class="win-btn" title="Развернуть" aria-label="Развернуть">
+              <svg class="ico" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>
+            </button>
+            <button id="btn-win-close" class="win-btn close" title="Закрыть" aria-label="Закрыть">
+              <svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div id="chat-canvas" class="chat-canvas">
+        <canvas id="ascii-bg" class="ascii-bg" aria-hidden="true"></canvas>
+        <div id="banner-area" class="banner-area hidden" role="status"></div>
+        <div id="todo-float-panel" class="todo-float-panel hidden" aria-label="План задач"></div>
+
+        <div class="messages-stage">
+          <section id="messages" class="messages" aria-live="polite" aria-atomic="false"></section>
+        </div>
+
+        <footer class="composer-wrap">
+          <div id="agent-top-shell" class="agent-top-shell" data-open="false" aria-hidden="true">
+            <div class="agent-top-shell-inner">
+              <div class="agent-top-bar">
+                <div class="agent-top-left">
+                  <div id="workspace-picker" class="workspace-picker">
+                    <button id="btn-workspace-menu" class="workspace-select-btn" type="button" tabindex="-1" aria-expanded="false" aria-haspopup="listbox" title="Выбрать область работы агента">
+                      <span id="workspace-icon" class="workspace-icon"></span>
+                      <span id="workspace-label" class="truncate">Весь ПК</span>
+                      <svg class="ico workspace-chevron" viewBox="0 0 16 16"><path d="m4.5 6 3.5 4 3.5-4"/></svg>
+                    </button>
+                    <div id="workspace-menu" class="workspace-menu" data-open="false" role="listbox" aria-label="Рабочие папки"></div>
+                  </div>
+                  <button id="btn-pick-workspace" class="workspace-add-btn" type="button" tabindex="-1" title="Добавить папку с диска">
+                    <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+                  </button>
+                </div>
+                <button id="btn-toggle-auto" class="btn-toggle agent-auto-btn" type="button" tabindex="-1" aria-pressed="false" title="Выполнять запись файлов и команды терминала без ручного подтверждения">
+                  <svg class="ico" viewBox="0 0 16 16"><path d="M8 2.2 3.5 4.2v3.6c0 2.9 2.2 4.7 4.5 5.4 2.3-.7 4.5-2.5 4.5-5.4V4.2z"/><path d="m6 8.2 1.4 1.4 2.8-3"/></svg>
+                  <span>Авто</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="composer">
+            <div class="textarea-wrap">
+              <span id="prompt-placeholder" class="prompt-placeholder" aria-hidden="true"></span>
+              <textarea id="prompt-input" rows="1" placeholder="" aria-label="Поле ввода сообщения"></textarea>
+            </div>
+            <div class="composer-foot">
+              <div class="composer-tools">
+                <button id="btn-toggle-thinking" class="btn-toggle" aria-pressed="false" title="Глубокий анализ (цепочка рассуждений)">
+                  <svg class="ico" viewBox="0 0 16 16"><path d="M5.5 12.5V11a3.2 3.2 0 0 1-2-3 3.3 3.3 0 0 1 2-3 2.7 2.7 0 0 1 5 0 3.3 3.3 0 0 1 2 3 3.2 3.2 0 0 1-2 3v1.5z"/><path d="M8 4.2v8.3M5.8 7.2 8 8.5l2.2-1.3"/></svg>
+                  <span>Глубокий анализ</span>
+                </button>
+                <button id="btn-toggle-search" class="btn-toggle" aria-pressed="false" title="Поиск актуальной информации в вебе">
+                  <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.8 1.8 1.8 9.2 0 11M8 2.5c-1.8 1.8-1.8 9.2 0 11"/></svg>
+                  <span>Поиск в вебе</span>
+                </button>
+                <button id="btn-toggle-agent" class="btn-toggle" aria-pressed="false" title="Автономный режим с доступом к файлам и терминалу">
+                  <svg class="ico" viewBox="0 0 16 16"><path d="M8.5 1.5L2.5 9H7.5L6.5 14.5L13.5 7H8.5L9.5 1.5Z"/></svg>
+                  <span>Агент</span>
+                </button>
+                <span id="stream-stage" class="stream-stage" role="status"></span>
+              </div>
+              <button id="btn-send" class="btn-send" title="Отправить (Enter)" aria-label="Отправить">
+                <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="12.5" x2="8" y2="3.5"/><path d="M4.5 7 8 3.5 11.5 7"/></svg>
+              </button>
+            </div>
+          </div>
+        </footer>
+      </div>
+    </main>
+
+    <!-- Split-pane Artifact / Preview Drawer -->
+    <aside id="artifact-panel" class="artifact-panel hidden" aria-label="Панель артефакта">
+      <div class="artifact-head">
+        <div class="artifact-meta">
+          <span id="artifact-title" class="artifact-title truncate">Артефакт</span>
+          <span id="artifact-lang" class="artifact-badge">code</span>
+        </div>
+        <div class="artifact-actions">
+          <div class="artifact-tabs" role="tablist">
+            <button id="tab-artifact-code" class="artifact-tab active" role="tab" aria-selected="true">Код</button>
+            <button id="tab-artifact-preview" class="artifact-tab hidden" role="tab" aria-selected="false">Превью</button>
+          </div>
+          <button id="btn-copy-artifact" class="btn-icon-sm" title="Копировать содержимое" aria-label="Копировать содержимое">
+            <svg class="ico" viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.6"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+          </button>
+          <button id="btn-close-artifact" class="btn-icon-sm" title="Закрыть панель (Esc)" aria-label="Закрыть панель артефакта">
+            <svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="artifact-body">
+        <pre id="artifact-code-view" class="artifact-code"><code></code></pre>
+        <iframe id="artifact-preview-frame" class="artifact-preview hidden" sandbox="allow-scripts" title="Превью артефакта"></iframe>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Accounts modal -->
+  <div id="modal-accounts" class="modal hidden" role="dialog" aria-modal="true" aria-label="Аккаунты">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Аккаунты</h2>
+        <button class="btn-icon close-modal" data-close="modal-accounts" aria-label="Закрыть">
+          <svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="accounts-list" class="accounts-list"></div>
+
+        <div class="modal-section">
+          <h3>Добавить аккаунт</h3>
+          <div class="form-row">
+            <input id="new-acc-label" type="text" placeholder="Имя профиля" />
+            <select id="new-acc-browser"></select>
+            <button id="btn-create-empty" class="btn-primary">Войти</button>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <h3>Взять из браузера</h3>
+          <div class="form-row">
+            <select id="import-browser-select"></select>
+            <select id="import-profile-select"></select>
+            <button id="btn-import-profile" class="btn-secondary">Импорт</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Presets modal -->
+  <div id="modal-settings" class="modal hidden" role="dialog" aria-modal="true" aria-label="Настройки">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="settings-head-left">
+          <h2>Настройки</h2>
+          <div class="settings-tabs" role="tablist">
+            <button type="button" class="settings-tab active" data-settings-tab="general" role="tab" aria-selected="true">Основное</button>
+            <button type="button" class="settings-tab" data-settings-tab="skills" role="tab" aria-selected="false">Скиллы</button>
+            <button type="button" class="settings-tab" data-settings-tab="memory" role="tab" aria-selected="false">Память</button>
+          </div>
+        </div>
+        <button class="btn-icon close-modal" data-close="modal-settings" aria-label="Закрыть">
+          <svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="settings-pane-general" class="settings-pane">
+          <div class="settings-row">
+            <div class="settings-info">
+              <div class="list-card-title">Фоновая сессия</div>
+              <div id="browser-status-text" class="list-card-sub">Не запущена</div>
+            </div>
+            <div class="list-card-actions">
+              <button id="btn-toggle-window" class="btn-secondary">Открыть окно</button>
+              <button id="btn-sleep-browser" class="btn-ghost-sm">Освободить память</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-info">
+              <div class="list-card-title">Выгрузка при простое</div>
+              <div class="list-card-sub">Через сколько минут закрывать фон</div>
+            </div>
+            <select id="select-idle" class="modal-select">
+              <option value="2">2 мин</option>
+              <option value="5">5 мин</option>
+              <option value="15">15 мин</option>
+              <option value="0">Выкл</option>
+            </select>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-info">
+              <div class="list-card-title">Лимит вывода инструментов</div>
+              <div class="list-card-sub">Максимум символов в ответе модели</div>
+            </div>
+            <select id="select-output-limit" class="modal-select">
+              <option value="6000">6 000</option>
+              <option value="10000">10 000</option>
+              <option value="20000">20 000</option>
+              <option value="40000">40 000</option>
+            </select>
+          </div>
+
+          <div class="modal-section">
+            <h3>Стили ответов</h3>
+            <div id="presets-list" class="presets-list"></div>
+            <input id="preset-id" type="hidden" />
+            <div class="form-col">
+              <input id="preset-name" type="text" placeholder="Название стиля" />
+              <textarea id="preset-prompt" rows="3" placeholder="Инструкция для начала нового диалога"></textarea>
+              <div class="form-row end">
+                <button id="btn-preset-reset" class="btn-ghost-sm">Сбросить</button>
+                <button id="btn-preset-save" class="btn-primary">Сохранить</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="settings-pane-skills" class="settings-pane hidden">
+          <div class="settings-pane-sub">Активные скиллы автоматически передаются агенту и дополняют его правила работы.</div>
+          <div id="skills-list" class="presets-list"></div>
+          <div class="modal-section">
+            <div class="section-head-row">
+              <h3>Добавить или загрузить скилл</h3>
+              <label class="btn-ghost-sm skill-file-btn" title="Загрузить .md файл со скиллом">
+                <input id="skill-file-input" type="file" accept=".md,.txt,.yaml" class="hidden" />
+                <span>Загрузить .md</span>
+              </label>
+            </div>
+            <div class="form-col">
+              <input id="skill-name" type="text" placeholder="Название скилла" />
+              <input id="skill-desc" type="text" placeholder="Короткое описание" />
+              <textarea id="skill-prompt" rows="4" placeholder="Инструкция или текст из SKILL.md"></textarea>
+              <div class="form-row end">
+                <button id="btn-skill-save" class="btn-primary">Установить скилл</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="settings-pane-memory" class="settings-pane hidden">
+          <div class="settings-pane-sub">Факты о вас, которые модель запоминает сама и учитывает при старте новых диалогов.</div>
+          <textarea id="user-memory-input" rows="9" placeholder="- Например: ОС Windows, основной стек Rust и JS, предпочитаю краткие ответы без воды."></textarea>
+          <div class="form-row end">
+            <button id="btn-memory-clear" class="btn-ghost-sm">Очистить память</button>
+            <button id="btn-memory-save" class="btn-primary">Сохранить память</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-app hCaptcha view -->
+  <div id="modal-captcha" class="modal hidden" role="dialog" aria-modal="true" aria-label="Проверка DeepSeek">
+    <div class="modal-card captcha-card">
+      <div class="modal-head">
+        <div>
+          <h2>Проверка DeepSeek</h2>
+          <div class="captcha-sub">Пройдите hCaptcha прямо здесь — это настоящая страница DeepSeek.</div>
+        </div>
+        <div class="captcha-head-actions">
+          <button id="btn-captcha-reload" class="btn-ghost-sm" type="button">Обновить страницу</button>
+          <button id="btn-captcha-close" class="btn-icon" type="button" aria-label="Закрыть">
+            <svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="captcha-stage" class="captcha-stage" tabindex="0">
+        <img id="captcha-frame" class="captcha-frame" alt="Окно проверки DeepSeek" draggable="false" />
+        <div id="captcha-placeholder" class="captcha-placeholder">Подключение к окну проверки…</div>
+      </div>
+      <div class="captcha-foot">
+        <span id="captcha-status" class="captcha-status">Ожидание проверки…</span>
+        <div class="captcha-foot-actions">
+          <button id="btn-captcha-done" class="btn-secondary" type="button">Готово</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="dsml.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

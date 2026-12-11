@@ -10,3 +10,5 @@ __pycache__/
 Thumbs.db
 *.apk
 *.log
+# Rust build artifacts (client/src-tauri/target)
+target/

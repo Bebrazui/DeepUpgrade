@@ -342,6 +342,7 @@ const DSML_CALLS_BLOCK_RE =
   /<\|DSML\|\|(?:(?:function_|tool_)?calls)\s*>([\s\S]*?)<\/\|DSML\|\|(?:(?:function_|tool_)?calls)\s*>/i;
 const DSML_INVOKE_RE = /<\|DSML\|\|invoke\s*([^>]*)>([\s\S]*?)<\/\|DSML\|\|invoke\s*>/gi;
 const DSML_PARAMETER_RE = /<\|DSML\|\|parameter\s*([^>]*)>([\s\S]*?)<\/\|DSML\|\|parameter\s*>/gi;
+const DSML_PARAMETER_TAG_RE = /<\/?\|DSML\|\|parameter[^>]*>/gi;
 const ATTRIBUTE_RE = /([A-Za-z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
 
 /**
@@ -379,7 +380,12 @@ function argumentValue(raw, stringFlag) {
   try { return JSON.parse(text); } catch (e) { return text; }
 }
 
-/** Parses canonical `<|DSML||invoke>` blocks into OpenAI tool calls. */
+/**
+ * Parses canonical `<|DSML||invoke>` blocks into OpenAI tool calls.
+ *
+ * `invoke name="json:tool"` carries a ready-made JSON call in the body
+ * instead of `<parameter>` tags, so it is unpacked separately.
+ */
 function extractInvocations(block) {
   const toolCalls = [];
   let index = 0;
@@ -388,19 +394,47 @@ function extractInvocations(block) {
   while ((invokeMatch = DSML_INVOKE_RE.exec(block || '')) !== null) {
     const name = String(parseAttributes(invokeMatch[1]).name || '').trim();
     if (!name) continue;
-    const args = {};
-    DSML_PARAMETER_RE.lastIndex = 0;
-    let paramMatch;
-    while ((paramMatch = DSML_PARAMETER_RE.exec(invokeMatch[2])) !== null) {
-      const attrs = parseAttributes(paramMatch[1]);
-      if (!attrs.name) continue;
-      args[attrs.name] = argumentValue(paramMatch[2], attrs.string);
+
+    let toolName = name;
+    let args = null;
+
+    if (name.toLowerCase() === 'json:tool') {
+      const raw = String(invokeMatch[2] || '')
+        .replace(DSML_PARAMETER_TAG_RE, '')
+        .trim();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.tool) {
+        toolName = String(parsed.tool).trim();
+        const nested = parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args)
+          ? parsed.args
+          : {};
+        args = Object.assign({}, parsed, nested);
+        delete args.tool;
+        delete args.args;
+      }
     }
+
+    if (!args) {
+      args = {};
+      DSML_PARAMETER_RE.lastIndex = 0;
+      let paramMatch;
+      while ((paramMatch = DSML_PARAMETER_RE.exec(invokeMatch[2])) !== null) {
+        const attrs = parseAttributes(paramMatch[1]);
+        if (!attrs.name) continue;
+        args[attrs.name] = argumentValue(paramMatch[2], attrs.string);
+      }
+    }
+
     toolCalls.push({
       id: `call_${Date.now().toString(36)}_${index++}`,
       type: 'function',
       function: {
-        name,
+        name: toolName,
         arguments: JSON.stringify(args)
       }
     });
