@@ -60,7 +60,6 @@ const state = {
   agentStopRequested: false,
   pendingApproval: null,
   pendingQuestion: null,
-  activeTodos: [],
   expiredAccounts: new Set(),
   justCreatedChatId: null,
   settingsTab: 'general',
@@ -571,11 +570,7 @@ const ALLOWED_AGENT_TOOLS = new Set([
   'read', 'read_file', 'view_file',
   'write', 'write_file', 'create_file',
   'edit', 'edit_file',
-  'list', 'list_files', 'ls',
-  'glob',
-  'grep', 'search',
   'shell', 'bash', 'sh', 'powershell', 'cmd', 'exec', 'terminal',
-  'todowrite', 'todo',
   'memory', 'remember', 'recall',
   'install_skill', 'add_skill',
   'question', 'ask',
@@ -1277,10 +1272,6 @@ function describeToolCall(name, args) {
   if (t === 'read' || t === 'read_file' || t === 'view_file') return a.path ? `Чтение ${a.path}` : 'Чтение файла';
   if (t === 'write' || t === 'write_file' || t === 'create_file') return a.path ? `Запись ${a.path}` : 'Запись файла';
   if (t === 'edit' || t === 'edit_file') return a.path ? `Правка ${a.path}` : 'Правка файла';
-  if (t === 'list' || t === 'list_files' || t === 'ls') return a.path ? `Список ${a.path}` : 'Список папки';
-  if (t === 'glob') return a.pattern ? `Файлы ${a.pattern}` : 'Поиск файлов';
-  if (t === 'grep' || t === 'search') return a.pattern ? `Поиск «${a.pattern}»` : 'Поиск текста';
-  if (t === 'todowrite' || t === 'todo') return 'Обновление плана задач';
   if (t === 'memory' || t === 'remember' || t === 'recall') return a.fact ? `Память: ${a.fact}` : 'Чтение памяти';
   if (t === 'install_skill' || t === 'add_skill') return a.name ? `Скилл: ${a.name}` : 'Установка скилла';
   if (t === 'question' || t === 'ask') return a.question || 'Вопрос пользователю';
@@ -1296,41 +1287,35 @@ function describeToolCall(name, args) {
 }
 
 /**
- * Разбирает вызов инструмента из fenced-блока ```json:tool или ```json.
+ * Разбирает все вызовы инструментов из fenced-блоков ```json:tool или ```json.
  * DSML-разметка разбирается отдельно (см. extractToolCalls).
  */
-function extractMarkdownToolCall(text) {
-  const tagged = text.match(/```json:tool\s*([\s\S]*?)```/i);
+function extractMarkdownToolCalls(text) {
   const candidates = [];
-  if (tagged) candidates.push(tagged[1]);
-  const generic = text.match(/```json\s*([\s\S]*?)```/gi);
-  if (generic) {
-    for (const block of generic) {
-      const inner = block.replace(/^```json\s*/i, '').replace(/```$/, '');
-      candidates.push(inner);
-    }
+  for (const m of text.matchAll(/```json(?::tool)?\s*([\s\S]*?)```/gi)) {
+    candidates.push(m[1]);
   }
+  const out = [];
   for (const cand of candidates) {
     try {
       const parsed = JSON.parse(cand.trim());
       if (parsed && typeof parsed === 'object' && typeof parsed.tool === 'string' && ALLOWED_AGENT_TOOLS.has(parsed.tool.trim())) {
         const { tool, args, ...rest } = parsed;
         const nestedArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
-        return {
+        out.push({
           tool: tool.trim(),
           args: { ...rest, ...nestedArgs }
-        };
+        });
       }
     } catch { /* ignore invalid JSON candidate */ }
   }
-  return null;
+  return out;
 }
 
 /**
  * Все вызовы инструментов из ответа модели.
  *
- * DeepSeek может прислать как один блок ```json:tool, так и DSML-разметку
- * с несколькими <invoke> внутри. Возвращает массив { tool, args }.
+ * Поддерживает пакетные вызовы как через DSML, так и через несколько ```json:tool.
  */
 function extractToolCalls(raw) {
   const text = String(raw || '');
@@ -1338,8 +1323,7 @@ function extractToolCalls(raw) {
     const dsmlCalls = window.DeepUpgradeDsml.parseToolCalls(text, ALLOWED_AGENT_TOOLS);
     if (dsmlCalls.calls.length) return dsmlCalls.calls;
   }
-  const one = extractMarkdownToolCall(text);
-  return one ? [one] : [];
+  return extractMarkdownToolCalls(text);
 }
 
 /** Первый вызов инструмента (совместимость с прежним API). */
@@ -1564,33 +1548,32 @@ function buildAssistantTurnNode(msgs, chat, options = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'msg-assistant';
 
-  const latestThinkingMsg = [...msgs].reverse().find((m) => (m.thinking || '').trim());
-  if (latestThinkingMsg && !attachStreaming) {
-    const thinking = latestThinkingMsg.thinking || '';
-    const details = document.createElement('details');
-    details.className = 'thinking-block';
-    const summary = document.createElement('summary');
-    summary.innerHTML = `
-      <svg class="ico thinking-ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/><path d="M8 5v3l2 1.5"/></svg>
-      <span class="thinking-label">Размышления · ${thinking.length} симв.</span>`;
-    const body = document.createElement('div');
-    body.className = 'thinking-body';
-    body.textContent = thinking;
-    details.append(summary, body);
-    wrap.appendChild(details);
-  }
-
   let bufferedTools = [];
   const flushTools = (isTrailing) => {
     if (!bufferedTools.length) return;
     wrap.appendChild(buildToolGroupNode(bufferedTools, settled && !isTrailing));
-    bufferedTools = [];
+    bufferedTools.length = 0;
   };
 
   let allCleanText = [];
   msgs.forEach((m, idx) => {
+    const thinking = (m.thinking || '').trim();
     const cleanText = stripToolBlocks(m.content || '', false);
     const evs = Array.isArray(m.toolEvents) ? m.toolEvents : [];
+    if (thinking) {
+      flushTools(false);
+      const details = document.createElement('details');
+      details.className = 'thinking-block';
+      const summary = document.createElement('summary');
+      summary.innerHTML = `
+        <svg class="ico thinking-ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/><path d="M8 5v3l2 1.5"/></svg>
+        <span class="thinking-label">Размышления · ${thinking.length} симв.</span>`;
+      const body = document.createElement('div');
+      body.className = 'thinking-body';
+      body.textContent = thinking;
+      details.append(summary, body);
+      wrap.appendChild(details);
+    }
     if (cleanText) {
       flushTools(false);
       const md = document.createElement('div');
@@ -1785,32 +1768,6 @@ function buildQuestionCardNode() {
   customRow.append(input, sendBtn);
   card.appendChild(customRow);
   return card;
-}
-
-function renderTodoPanel() {
-  const panel = el('todo-float-panel');
-  if (!panel) return;
-  const chat = activeChat();
-  const todos = Array.isArray(state.activeTodos) ? state.activeTodos : [];
-  if (!chat || !todos.length) {
-    panel.classList.add('hidden');
-    panel.innerHTML = '';
-    return;
-  }
-  const doneCount = todos.filter((t) => t.status === 'completed').length;
-  panel.classList.remove('hidden');
-  panel.innerHTML = `
-    <div class="todo-float-head">
-      <span>План действий</span>
-      <span>${doneCount}/${todos.length}</span>
-    </div>
-    <div class="todo-float-list">
-      ${todos.map((t) => {
-        const cls = t.status === 'completed' ? 'is-done' : t.status === 'in_progress' ? 'is-active' : '';
-        const mark = t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '•' : '○';
-        return `<span class="todo-float-item ${cls}"><span>${mark}</span><span>${escapeHtml(t.content || '')}</span></span>`;
-      }).join('')}
-    </div>`;
 }
 
 function renderMessages() {
@@ -2047,7 +2004,6 @@ function renderComposer() {
 function renderAll() {
   renderSidebar();
   renderTopbar();
-  renderTodoPanel();
   renderMessages();
   renderComposer();
   renderArtifactPanel();
@@ -2064,7 +2020,6 @@ async function refreshStatus() {
 
 async function selectChat(chatId) {
   state.data.activeChatId = chatId;
-  state.activeTodos = [];
   renderAll();
   invoke('select_chat', { chatId }).catch(() => {});
 }
@@ -2093,7 +2048,6 @@ async function createNewChat() {
   state.data.chats.unshift(chat);
   state.data.activeChatId = chat.id;
   state.justCreatedChatId = chat.id;
-  state.activeTodos = [];
   renderAll();
   if (asciiRipple) {
     const host = el('chat-canvas');
@@ -2137,10 +2091,6 @@ function describeToolStage(name) {
   if (t === 'read' || t === 'read_file' || t === 'view_file') return 'Чтение файла…';
   if (t === 'write' || t === 'write_file' || t === 'create_file') return 'Запись файла…';
   if (t === 'edit' || t === 'edit_file') return 'Правка файла…';
-  if (t === 'list' || t === 'list_files' || t === 'ls') return 'Просмотр папки…';
-  if (t === 'glob') return 'Поиск файлов…';
-  if (t === 'grep' || t === 'search') return 'Поиск по тексту…';
-  if (t === 'todowrite' || t === 'todo') return 'Обновление плана…';
   if (t === 'memory' || t === 'remember' || t === 'recall') return 'Память о вас…';
   if (t === 'install_skill' || t === 'add_skill') return 'Установка скилла…';
   if (t === 'question' || t === 'ask') return 'Ожидание ответа…';
@@ -2229,9 +2179,10 @@ async function sendPromptText(rawText) {
   state.streamStage = 'Подключение…';
   renderAll();
 
-  const MAX_AGENT_STEPS = 8;
+  const MAX_AGENT_STEPS = 16;
   let outgoingText = text;
   let outgoingHidden = false;
+  let totalToolChars = 0;
 
   try {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
@@ -2331,11 +2282,6 @@ async function sendPromptText(rawText) {
           execArgs = { ...(toolCall.args || {}), answer };
         }
 
-        if (toolLc === 'todowrite' || toolLc === 'todo') {
-          state.activeTodos = Array.isArray(execArgs?.todos) ? execArgs.todos : [];
-          renderTodoPanel();
-        }
-
         const runningIdx = lastMsg.toolEvents.length;
         lastMsg.toolEvents.push({
           ok: true,
@@ -2374,8 +2320,14 @@ async function sendPromptText(rawText) {
       }
 
       if (!toolOutputs.length) break;
-      if (state.agentStopRequested) break;
-      outgoingText = '[TOOL OUTPUT]\n' + toolOutputs.join('\n\n');
+      if (state.agentStopRequested || step + 1 >= MAX_AGENT_STEPS) break;
+      const joinedOut = toolOutputs.join('\n\n');
+      totalToolChars += joinedOut.length;
+      const nextStepNum = step + 2;
+      const stepNote = nextStepNum >= MAX_AGENT_STEPS
+        ? `[шаг ${nextStepNum}/${MAX_AGENT_STEPS} — последний шаг, подводи итог для пользователя без вызова инструментов | вывод ${totalToolChars} симв.]`
+        : `[шаг ${nextStepNum}/${MAX_AGENT_STEPS} | вывод ${totalToolChars} симв.]`;
+      outgoingText = `${stepNote}\n[TOOL OUTPUT]\n${joinedOut}`;
       outgoingHidden = true;
     }
   } catch (err) {
@@ -3208,6 +3160,10 @@ function wireCaptchaEvents() {
     const key = ev.key;
     if (key.length !== 1 && !captchaVk(key)) return;
     ev.preventDefault();
+    if (key.length === 1 && key.charCodeAt(0) > 127) {
+      captchaSend({ type: 'text', text: key });
+      return;
+    }
     const code = captchaCodeFor(key);
     const vk = key.length === 1 ? key.toUpperCase().charCodeAt(0) : captchaVk(key);
     captchaSend({ type: 'key', event: 'keyDown', key, code, vk });

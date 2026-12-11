@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 const MAX_OUTPUT_CHARS: usize = 12_000;
 const SHELL_TIMEOUT_SECS: u64 = 30;
-const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".next", "dist", "__pycache__"];
+const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,13 +85,40 @@ fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
     None
 }
 
-fn truncate_text(s: &str, max_chars: usize) -> String {
+fn truncate_middle(s: &str, max_chars: usize, full_log: Option<&Path>) -> String {
     let count = s.chars().count();
-    if count <= max_chars {
+    if max_chars == 0 || count <= max_chars {
         return s.to_string();
     }
-    let head: String = s.chars().take(max_chars).collect();
-    format!("{head}\n… [обрезано: показано {max_chars} из {count} симв.]")
+    let head_len = max_chars / 2;
+    let tail_len = max_chars - head_len;
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s.chars().skip(count - tail_len).collect();
+    let omitted = count - max_chars;
+    let path_note = full_log
+        .map(|p| format!("; полный вывод: {}", p.display()))
+        .unwrap_or_default();
+    format!("{head}\n… [обрезано {omitted} из {count} симв.{path_note}] …\n{tail}")
+}
+
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    truncate_middle(s, max_chars, None)
+}
+
+fn save_tool_log(tool: &str, full_text: &str) -> Option<PathBuf> {
+    let dir = accounts::root_dir().join("tool-logs");
+    fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let safe_tool: String = tool
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{safe_tool}-{stamp}.log"));
+    fs::write(&path, full_text).ok()?;
+    Some(path)
 }
 
 fn file_basename(p: &Path) -> String {
@@ -339,229 +366,6 @@ fn exec_edit(workspace: Option<&str>, args: &Value) -> ToolExecutionResult {
     }
 }
 
-fn exec_list(workspace: Option<&str>, args: &Value) -> ToolExecutionResult {
-    let raw_path = str_arg(args, &["path", "dirPath"]);
-    let dir = resolve_path(workspace, &raw_path);
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) => {
-            return err_result(
-                "list",
-                "folder",
-                "Ошибка чтения папки",
-                &format!("Не удалось открыть '{}': {e}", dir.display()),
-            )
-        }
-    };
-
-    let mut rows = Vec::new();
-    for entry in entries.flatten().take(200) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            rows.push(format!("[DIR]  {name}"));
-        } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            rows.push(format!("[FILE] {name} ({size} Б)"));
-        }
-    }
-    rows.sort();
-    let text = if rows.is_empty() {
-        "(пустая папка)".to_string()
-    } else {
-        rows.join("\n")
-    };
-
-    ToolExecutionResult {
-        ok: true,
-        tool: "list".to_string(),
-        kind: "folder".to_string(),
-        title: format!("Список файлов: {}", file_basename(&dir)),
-        summary: dir.to_string_lossy().to_string(),
-        detail: truncate_text(&text, MAX_OUTPUT_CHARS),
-        output_for_model: format!("Содержимое '{}':\n{}", dir.display(), truncate_text(&text, MAX_OUTPUT_CHARS)),
-        adds: None,
-        dels: None,
-        range: None,
-    }
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn walk_files(root: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= max_files {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if IGNORED_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            walk_files(&path, out, max_files);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
-fn exec_glob(workspace: Option<&str>, args: &Value) -> ToolExecutionResult {
-    let pattern = str_arg(args, &["pattern", "glob"]);
-    let raw_path = str_arg(args, &["path"]);
-    let root = resolve_path(workspace, &raw_path);
-    if pattern.trim().is_empty() {
-        return err_result("glob", "web search", "Ошибка поиска файлов", "Не задан шаблон pattern.");
-    }
-
-    let mut files = Vec::new();
-    walk_files(&root, &mut files, 4000);
-    let pat_norm = pattern.replace('\\', "/");
-    let match_name_only = !pat_norm.contains('/');
-    let clean_pat = pat_norm.trim_start_matches("**/");
-
-    let mut hits = Vec::new();
-    for f in files {
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(&f)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let candidate = if match_name_only {
-            file_basename(&f)
-        } else {
-            rel.clone()
-        };
-        if wildcard_match(clean_pat, &candidate) || wildcard_match(&pat_norm, &rel) {
-            hits.push(rel);
-            if hits.len() >= 100 {
-                break;
-            }
-        }
-    }
-
-    let text = if hits.is_empty() {
-        "Совпадений не найдено.".to_string()
-    } else {
-        hits.join("\n")
-    };
-
-    ToolExecutionResult {
-        ok: true,
-        tool: "glob".to_string(),
-        kind: "web search".to_string(),
-        title: format!("Поиск файлов ({})", hits.len()),
-        summary: pattern.clone(),
-        detail: truncate_text(&text, MAX_OUTPUT_CHARS),
-        output_for_model: truncate_text(&text, MAX_OUTPUT_CHARS),
-        adds: None,
-        dels: None,
-        range: None,
-    }
-}
-
-fn exec_grep(workspace: Option<&str>, args: &Value) -> ToolExecutionResult {
-    let query = str_arg(args, &["pattern", "query", "text"]);
-    if query.is_empty() {
-        return err_result("grep", "web search", "Ошибка поиска текста", "Не задан шаблон pattern.");
-    }
-    let raw_path = str_arg(args, &["path"]);
-    let include = str_arg(args, &["include"]);
-    let root = resolve_path(workspace, &raw_path);
-    let q_lower = query.to_lowercase();
-
-    let mut files = Vec::new();
-    if root.is_file() {
-        files.push(root.clone());
-    } else {
-        walk_files(&root, &mut files, 3000);
-    }
-
-    let mut hits = Vec::new();
-    for f in files {
-        if !include.is_empty() && !wildcard_match(&include, &file_basename(&f)) {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&f) else {
-            continue;
-        };
-        if meta.len() > 1_000_000 {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&f) else {
-            continue;
-        };
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(&f)
-            .to_string_lossy()
-            .replace('\\', "/");
-        for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&q_lower) {
-                let snippet: String = line.trim().chars().take(180).collect();
-                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
-                if hits.len() >= 80 {
-                    break;
-                }
-            }
-        }
-        if hits.len() >= 80 {
-            break;
-        }
-    }
-
-    let text = if hits.is_empty() {
-        "Совпадений не найдено.".to_string()
-    } else {
-        hits.join("\n")
-    };
-
-    ToolExecutionResult {
-        ok: true,
-        tool: "grep".to_string(),
-        kind: "web search".to_string(),
-        title: format!("Поиск по тексту ({})", hits.len()),
-        summary: query,
-        detail: truncate_text(&text, MAX_OUTPUT_CHARS),
-        output_for_model: truncate_text(&text, MAX_OUTPUT_CHARS),
-        adds: None,
-        dels: None,
-        range: None,
-    }
-}
-
 async fn run_process_with_timeout(
     mut cmd: Command,
     tool: &str,
@@ -569,10 +373,12 @@ async fn run_process_with_timeout(
     title_ok: &str,
     summary: String,
     header_in_detail: &str,
+    timeout_secs: u64,
 ) -> ToolExecutionResult {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
     {
@@ -592,7 +398,7 @@ async fn run_process_with_timeout(
         }
     };
 
-    let output = match tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), child.wait_with_output()).await {
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
             return err_result(tool, kind, "Ошибка выполнения", &format!("Сбой выполнения: {e}"))
@@ -602,7 +408,7 @@ async fn run_process_with_timeout(
                 tool,
                 kind,
                 "Таймаут выполнения",
-                &format!("Задача не завершилась за {SHELL_TIMEOUT_SECS} с и была остановлена."),
+                &format!("Задача не завершилась за {timeout_secs} с и была остановлена."),
             )
         }
     };
@@ -625,7 +431,9 @@ async fn run_process_with_timeout(
         combined = "(выполнено без вывода)".to_string();
     }
     let detail = truncate_text(&format!("{header_in_detail}\n\n{combined}"), MAX_OUTPUT_CHARS);
-    let model_out = truncate_text(&format!("exit_code: {code}\n{combined}"), MAX_OUTPUT_CHARS);
+    // Оставляем полный вывод до execute_tool_with_limit, чтобы пользовательский
+    // output_limit и сохранение полного лога работали без преждевременного среза.
+    let model_out = format!("exit_code: {code}\n{combined}");
 
     ToolExecutionResult {
         ok: output.status.success(),
@@ -656,6 +464,9 @@ async fn exec_shell(workspace: Option<&str>, args: &Value) -> ToolExecutionResul
     } else {
         resolve_path(workspace, &cwd_raw)
     };
+    let timeout_secs = usize_arg(args, &["timeout_s", "timeout", "timeout_secs"])
+        .map(|n| (n as u64).clamp(5, MAX_SHELL_TIMEOUT_SECS))
+        .unwrap_or(SHELL_TIMEOUT_SECS);
 
     let mut cmd = if cfg!(target_os = "windows") {
         let mut c = Command::new("powershell.exe");
@@ -668,55 +479,16 @@ async fn exec_shell(workspace: Option<&str>, args: &Value) -> ToolExecutionResul
     };
     cmd.current_dir(&cwd);
     let header = format!("$ {command}");
-    run_process_with_timeout(cmd, "shell", "terminal", "Выполнена команда", command, &header).await
-}
-
-fn exec_todowrite(args: &Value) -> ToolExecutionResult {
-    let items = args
-        .get("todos")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut lines = Vec::new();
-    let mut done_count = 0usize;
-    for item in &items {
-        let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-        if status == "completed" {
-            done_count += 1;
-        }
-        let mark = match status {
-            "completed" => "[x]",
-            "in_progress" => "[~]",
-            "cancelled" => "[-]",
-            _ => "[ ]",
-        };
-        if !content.is_empty() {
-            lines.push(format!("{mark} {content}"));
-        }
-    }
-    let detail = if lines.is_empty() {
-        "Список задач пуст.".to_string()
-    } else {
-        lines.join("\n")
-    };
-    ToolExecutionResult {
-        ok: true,
-        tool: "todowrite".to_string(),
-        kind: "list".to_string(),
-        title: format!("План задач ({done_count}/{})", items.len()),
-        summary: items
-            .iter()
-            .find(|i| i.get("status").and_then(|v| v.as_str()) == Some("in_progress"))
-            .and_then(|i| i.get("content").and_then(|v| v.as_str()))
-            .unwrap_or("Обновлён прогресс")
-            .to_string(),
-        detail: detail.clone(),
-        output_for_model: format!("Список задач обновлён:\n{detail}"),
-        adds: None,
-        dels: None,
-        range: None,
-    }
+    run_process_with_timeout(
+        cmd,
+        "shell",
+        "terminal",
+        "Выполнена команда",
+        command,
+        &header,
+        timeout_secs,
+    )
+    .await
 }
 
 fn err_result(tool: &str, kind: &str, title: &str, msg: &str) -> ToolExecutionResult {
@@ -744,17 +516,14 @@ pub async fn execute_tool_with_limit(
         "read" | "read_file" | "view_file" => exec_read(workspace, args),
         "write" | "write_file" | "create_file" => exec_write(workspace, args),
         "edit" | "edit_file" => exec_edit(workspace, args),
-        "list" | "list_files" | "ls" => exec_list(workspace, args),
-        "glob" => exec_glob(workspace, args),
-        "grep" | "search" => exec_grep(workspace, args),
         "shell" | "bash" | "sh" | "powershell" | "cmd" | "exec" | "terminal" => {
             exec_shell(workspace, args).await
         }
-        "todowrite" | "todo" => exec_todowrite(args),
         other => err_result(other, "default", "Неизвестный инструмент", &format!("Инструмент '{other}' не поддерживается.")),
     };
-    if output_limit > 0 {
-        res.output_for_model = truncate_text(&res.output_for_model, output_limit);
+    if output_limit > 0 && res.output_for_model.chars().count() > output_limit {
+        let log_path = save_tool_log(&res.tool, &res.output_for_model);
+        res.output_for_model = truncate_middle(&res.output_for_model, output_limit, log_path.as_deref());
     }
     res
 }
@@ -774,7 +543,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn read_write_edit_and_grep_work_on_real_fs() {
+    async fn read_write_edit_work_on_real_fs() {
         let dir = std::env::temp_dir().join(format!("du-agent-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -794,10 +563,6 @@ mod tests {
         assert!(r.detail.contains("gamma"));
         assert_eq!(r.range.as_deref(), Some("L1-L2"));
 
-        let g = execute_tool(Some(&ws), "grep", &json!({ "pattern": "gamma" })).await;
-        assert!(g.ok);
-        assert!(g.detail.contains("a.txt:2:"));
-
         let e2 = execute_tool(
             Some(&ws),
             "edit",
@@ -814,10 +579,15 @@ mod tests {
         assert!(r2.detail.contains("GAMMA"));
         assert!(!r2.detail.contains("ALPHA"));
 
-        let t = execute_tool(Some(&ws), "todowrite", &json!({ "todos": [{ "content": "step1", "status": "completed" }] })).await;
-        assert!(t.ok);
-        assert!(t.title.contains("1/1"));
-
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_middle_keeps_head_and_tail() {
+        let text = "HEAD_PART_0123456789_MIDDLE_PADDING_END_PART_9876543210";
+        let cut = truncate_middle(text, 20, Some(Path::new("C:/logs/shell.log")));
+        assert!(cut.starts_with("HEAD_PART_"));
+        assert!(cut.ends_with("9876543210"));
+        assert!(cut.contains("C:/logs/shell.log"));
     }
 }

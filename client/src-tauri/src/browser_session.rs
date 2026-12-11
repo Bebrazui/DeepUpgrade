@@ -218,6 +218,9 @@ impl BrowserManager {
                     if sess.windowed || sess.in_flight.load(Ordering::Relaxed) > 0 {
                         continue;
                     }
+                    if mgr.captcha_stops.lock().await.contains_key(&sess.account_id) {
+                        continue;
+                    }
                     let elapsed = sess.last_activity.lock().await.elapsed();
                     if elapsed >= limit {
                         mgr.sessions.lock().await.remove(&sess.account_id);
@@ -627,6 +630,7 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
                 .cloned()
                 .ok_or_else(|| "Браузер не запущен. Отправьте сообщение ещё раз.".to_string())?
         };
+        sess.touch().await;
         let stop = Arc::new(AtomicBool::new(false));
         self.captcha_stops
             .lock()
@@ -701,7 +705,9 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             let _ = cdp
                 .send("Page.stopScreencast", json!({}), Some(&page_session))
                 .await;
-            let _ = app.emit("captcha:stop", json!({ "accountId": account_id }));
+            if !stop.load(Ordering::Relaxed) {
+                let _ = app.emit("captcha:stop", json!({ "accountId": account_id }));
+            }
         });
         Ok(())
     }
@@ -727,6 +733,7 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
                 .cloned()
                 .ok_or_else(|| "Браузер не запущен.".to_string())?
         };
+        sess.touch().await;
         let kind = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let sid = Some(sess.session_id.as_str());
         match kind {
@@ -1097,6 +1104,35 @@ async fn wait_for_composer(
     Err("Поле ввода не появилось: страница не загрузилась или аккаунт разлогинен.".to_string())
 }
 
+fn emit_parsed_deltas(
+    app: &AppHandle,
+    chat_id: &str,
+    parsed: &page_scripts::ParsedAnswer,
+    emitted_thinking: &mut usize,
+    emitted_content: &mut usize,
+    captured_session_id: &Option<String>,
+) {
+    for (kind, text, cursor) in [
+        ("thinking", &parsed.thinking, emitted_thinking),
+        ("content", &parsed.content, emitted_content),
+    ] {
+        if text.len() > *cursor && text.is_char_boundary(*cursor) {
+            let delta = text[*cursor..].to_string();
+            *cursor = text.len();
+            let _ = app.emit(
+                "chat:stream",
+                StreamEventPayload {
+                    chat_id: chat_id.to_string(),
+                    kind: kind.to_string(),
+                    delta,
+                    stage: String::new(),
+                    deepseek_session_id: captured_session_id.clone(),
+                },
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_on_session(
     cdp: &Arc<CdpClient>,
@@ -1319,38 +1355,14 @@ async fn send_on_session(
                                         captured_session_id = Some(sid.clone());
                                     }
                                 }
-                                if parsed.thinking.len() > emitted_thinking
-                                    && parsed.thinking.is_char_boundary(emitted_thinking)
-                                {
-                                    let delta = parsed.thinking[emitted_thinking..].to_string();
-                                    emitted_thinking = parsed.thinking.len();
-                                    let _ = app.emit(
-                                        "chat:stream",
-                                        StreamEventPayload {
-                                            chat_id: chat_id.to_string(),
-                                            kind: "thinking".to_string(),
-                                            delta,
-                                            stage: String::new(),
-                                            deepseek_session_id: captured_session_id.clone(),
-                                        },
-                                    );
-                                }
-                                if parsed.content.len() > emitted_content
-                                    && parsed.content.is_char_boundary(emitted_content)
-                                {
-                                    let delta = parsed.content[emitted_content..].to_string();
-                                    emitted_content = parsed.content.len();
-                                    let _ = app.emit(
-                                        "chat:stream",
-                                        StreamEventPayload {
-                                            chat_id: chat_id.to_string(),
-                                            kind: "content".to_string(),
-                                            delta,
-                                            stage: String::new(),
-                                            deepseek_session_id: captured_session_id.clone(),
-                                        },
-                                    );
-                                }
+                                emit_parsed_deltas(
+                                    app,
+                                    chat_id,
+                                    &parsed,
+                                    &mut emitted_thinking,
+                                    &mut emitted_content,
+                                    &captured_session_id,
+                                );
                                 if parsed.done {
                                     finished = true;
                                 }
@@ -1389,6 +1401,14 @@ async fn send_on_session(
         let tail = raw_sse[sse_cursor..].trim_end_matches('\r');
         if !tail.is_empty() {
             page_scripts::apply_sse_line(tail, &mut parsed);
+            emit_parsed_deltas(
+                app,
+                chat_id,
+                &parsed,
+                &mut emitted_thinking,
+                &mut emitted_content,
+                &captured_session_id,
+            );
         }
     }
 

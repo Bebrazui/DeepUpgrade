@@ -364,10 +364,9 @@ fn today_ymd() -> String {
 }
 
 /// Инструменты, которые субагент имеет право вызывать.
-const SUBAGENT_TOOLS: [&str; 26] = [
+const SUBAGENT_TOOLS: &[&str] = &[
     "read", "read_file", "view_file", "write", "write_file", "create_file", "edit", "edit_file",
-    "list", "list_files", "ls", "glob", "grep", "search", "shell", "bash", "sh", "powershell",
-    "cmd", "exec", "terminal", "todowrite", "todo", "memory", "remember", "recall",
+    "shell", "bash", "sh", "powershell", "cmd", "exec", "terminal", "memory", "remember", "recall",
 ];
 
 fn subagent_tool_allowed(name: &str) -> bool {
@@ -375,8 +374,9 @@ fn subagent_tool_allowed(name: &str) -> bool {
     SUBAGENT_TOOLS.contains(&lowered.as_str())
 }
 
-/// Ищет вызов инструмента в fenced-блоке ```json:tool (старый формат).
-fn extract_markdown_tool_call(raw: &str) -> Option<(String, Value)> {
+/// Ищет все вызовы инструментов в fenced-блоках ```json:tool или ```json.
+fn extract_markdown_tool_calls(raw: &str) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
     let mut start = 0usize;
     while let Some(rel) = raw[start..].find("```json") {
         let block_start = start + rel;
@@ -403,18 +403,18 @@ fn extract_markdown_tool_call(raw: &str) -> Option<(String, Value)> {
                         for (k, v) in nested {
                             map.insert(k, v);
                         }
-                        return Some((tool_name, Value::Object(map)));
+                        out.push((tool_name, Value::Object(map)));
                     }
                 }
             }
         }
     }
-    None
+    out
 }
 
 /// Все вызовы инструментов из ответа модели.
 ///
-/// Поддерживаются и DSML-разметка DeepSeek, и fenced-блок ```json:tool.
+/// Поддерживаются и DSML-разметка DeepSeek, и fenced-блоки ```json:tool.
 fn extract_subagent_tool_calls(raw: &str) -> Vec<(String, Value)> {
     let dsml_calls = dsml::parse_calls(raw);
     if !dsml_calls.is_empty() {
@@ -425,7 +425,7 @@ fn extract_subagent_tool_calls(raw: &str) -> Vec<(String, Value)> {
             .collect();
     }
 
-    extract_markdown_tool_call(raw).into_iter().collect()
+    extract_markdown_tool_calls(raw)
 }
 
 async fn run_single_subagent(
@@ -601,7 +601,13 @@ async fn run_single_subagent(
             }
         }
 
-        let tool_reply = format!("[TOOL OUTPUT]\n{}", tool_replies.join("\n\n"));
+        let next_step = step + 2;
+        let step_tag = if step + 1 >= 4 {
+            format!("[шаг {next_step}/5 — последний шаг, дай итоговый ответ без вызова инструментов]")
+        } else {
+            format!("[шаг {next_step}/5]")
+        };
+        let tool_reply = format!("{step_tag}\n[TOOL OUTPUT]\n{}", tool_replies.join("\n\n"));
         {
             let mut data = state.data.lock().await;
             if let Some(chat) = data.chats.iter_mut().find(|c| c.id == sub_chat.id) {
