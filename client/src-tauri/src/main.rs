@@ -1,4 +1,6 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Приложение запускается как обычное десктопное окно: отдельное окно
+// консоли рядом с ним не нужно (в debug-сборке консоль тоже скрыта).
+#![windows_subsystem = "windows"]
 
 fn main() {
     deepupgrade_client::run();

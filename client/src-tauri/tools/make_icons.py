@@ -59,7 +59,9 @@ def bezier_points(p0, p1, p2, p3, steps=96):
 
 
 def build_polyline():
-    points = []
+    # Начинаем с первой точки пути: иначе первый отрезок (верхняя часть
+    # левой линии) теряется и знак получается недописанным.
+    points = [SEGMENTS[0][1]]
     current = SEGMENTS[0][1]
     for seg in SEGMENTS:
         if seg[0] == "L":

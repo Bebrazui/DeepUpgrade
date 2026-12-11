@@ -3607,20 +3607,51 @@ function wireCaptchaEvents() {
 
 /**
  * Заставка запуска: логотип рисуется, потом плавно уходит, открывая приложение.
+ *
+ * Заставка ждёт и готовности данных, и окончания отрисовки логотипа, чтобы
+ * знак всегда был дорисован целиком.
  */
-const SPLASH_MIN_VISIBLE_MS = 900;
+const SPLASH_MIN_VISIBLE_MS = 1250;
+const SPLASH_MAX_WAIT_MS = 3200;
 const splashStartedAt = Date.now();
+let splashAppReady = false;
+let splashAnimDone = false;
 
-function hideSplash() {
+function maybeHideSplash() {
   const splash = el('splash');
   if (!splash || splash.dataset.hidden === '1') return;
+  if (!splashAppReady) return;
+  if (!splashAnimDone && Date.now() - splashStartedAt < SPLASH_MAX_WAIT_MS) return;
+
   splash.dataset.hidden = '1';
-  const elapsed = Date.now() - splashStartedAt;
-  const delay = Math.max(0, SPLASH_MIN_VISIBLE_MS - elapsed);
+  const delay = Math.max(0, SPLASH_MIN_VISIBLE_MS - (Date.now() - splashStartedAt));
   setTimeout(() => {
     splash.classList.add('is-hidden');
     setTimeout(() => splash.remove(), 600);
   }, delay);
+}
+
+function hideSplash() {
+  splashAppReady = true;
+  maybeHideSplash();
+}
+
+/** Следит за окончанием отрисовки логотипа в заставке. */
+function watchSplashAnimation() {
+  const path = document.querySelector('.splash-logo-path');
+  if (!path) {
+    splashAnimDone = true;
+    return;
+  }
+  path.addEventListener('animationend', () => {
+    splashAnimDone = true;
+    maybeHideSplash();
+  }, { once: true });
+  // Страховка: если анимация отклюлена (prefers-reduced-motion), события не будет.
+  setTimeout(() => {
+    splashAnimDone = true;
+    maybeHideSplash();
+  }, SPLASH_MAX_WAIT_MS);
 }
 
 async function init() {
@@ -3629,6 +3660,7 @@ async function init() {
   startPlaceholderCycle();
   wireEvents();
   wireCaptchaEvents();
+  watchSplashAnimation();
 
   await listen('chat:stream', ({ payload }) => {
     if (!payload || payload.chatId !== state.streamingChatId) return;
