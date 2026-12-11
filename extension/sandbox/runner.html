@@ -368,9 +368,9 @@
             const isDir = item.isDir || p.slice(prefix.length).includes('/');
             const dateStr = new Date(item.mtime).toISOString().slice(0, 16).replace('T', ' ');
             if (isDir) {
-              results.push(`drwxr-xr-x  alex  alex  4096  ${dateStr}  ${sub}/`);
+              results.push(`drwxr-xr-x  user  user  4096  ${dateStr}  ${sub}/`);
             } else {
-              results.push(`-rw-r--r--  alex  alex  ${item.size.toString().padStart(5, ' ')}  ${dateStr}  ${sub}`);
+              results.push(`-rw-r--r--  user  user  ${item.size.toString().padStart(5, ' ')}  ${dateStr}  ${sub}`);
             }
           }
         }
@@ -392,9 +392,9 @@
               const mtime = st.mtime ? st.mtime.getTime() : Date.now();
               const dateStr = new Date(mtime).toISOString().slice(0, 16).replace('T', ' ');
               if (isDir) {
-                results.push(`drwxr-xr-x  alex  alex  4096  ${dateStr}  ${name}/`);
+                results.push(`drwxr-xr-x  user  user  4096  ${dateStr}  ${name}/`);
               } else {
-                results.push(`-rw-r--r--  alex  alex  ${String(st.size).padStart(5, ' ')}  ${dateStr}  ${name}`);
+                results.push(`-rw-r--r--  user  user  ${String(st.size).padStart(5, ' ')}  ${dateStr}  ${name}`);
               }
               seen.add(name);
             }
@@ -778,9 +778,9 @@
           loopSignal: null,
           returnSignal: null,
           env: {
-            HOME: '/home/alex',
-            USER: 'alex',
-            LOGNAME: 'alex',
+            HOME: '/home/user',
+            USER: 'user',
+            LOGNAME: 'user',
             SHELL: '/bin/bash',
             BASH: '/bin/bash',
             BASH_VERSION: '5.2.15(1)-release',
@@ -1038,6 +1038,8 @@
           };
           tokens.push(token);
           if (pending && pending.delimiter === null) {
+            const hasQuote = cur.parts.some(p => p.kind === 'single' || p.kind === 'double');
+            pending.quoted = hasQuote;
             pending.delimiter = token.raw;
             token.heredocDelim = true;
           }
@@ -1077,8 +1079,14 @@
           let buf = '';
           while (j < n && src[j] !== '"') {
             if (src[j] === '\\' && j + 1 < n && '"\\$`'.includes(src[j + 1])) {
-              buf += src[j + 1];
+              buf += src[j] + src[j + 1];
               j += 2;
+              continue;
+            }
+            if (src[j] === '$' && src[j + 1] === '(') {
+              const inner = shellReadBalanced(src, j + 1);
+              buf += src.slice(j, inner.end + 1);
+              j = inner.end + 1;
               continue;
             }
             buf += src[j++];
@@ -1114,6 +1122,7 @@
               j = lineEnd + 1;
             }
             pending.token.heredoc = body.join('\n') + (body.length ? '\n' : '');
+            pending.token.heredocQuoted = !!pending.quoted;
             pending = null;
             tokens.push({ type: 'op', value: ';' });
             continue;
@@ -1175,7 +1184,7 @@
               continue;
             }
             if (t.value === '<<' || t.value === '<<-') {
-              redirs.push({ op: t.value, heredoc: t.heredoc || '' });
+              redirs.push({ op: t.value, heredoc: t.heredoc || '', heredocQuoted: !!t.heredocQuoted });
               i++;
               continue;
             }
@@ -1421,19 +1430,25 @@
           }
         }
 
-        // 7. Array assignment: arr=(one two three) or arr+=(four)
-        if (tokens[i] && tokens[i].type === 'word' && /^[A-Za-z_][A-Za-z0-9_]*\+?=$/.test(tokens[i].raw) &&
-            tokens[i + 1] && tokens[i + 1].type === 'op' && tokens[i + 1].value === '(') {
-          const isAppend = tokens[i].raw.includes('+=');
-          const arrName = tokens[i].raw.replace(/\+?=$/, '');
-          i += 2;
+        // 7. Array assignment: arr=(one two three) or arr+=(four) or declare -A arr=(...)
+        const isDeclare = peekWord('declare');
+        const tokenOffset = isDeclare ? (tokens[i + 1] && tokens[i + 1].raw === '-A' ? 2 : 1) : 0;
+        const targetToken = tokens[i + tokenOffset];
+        const nextOp = tokens[i + tokenOffset + 1];
+
+        if (targetToken && targetToken.type === 'word' && /^[A-Za-z_][A-Za-z0-9_]*\+?=$/.test(targetToken.raw) &&
+            nextOp && nextOp.type === 'op' && nextOp.value === '(') {
+          const isAppend = targetToken.raw.includes('+=');
+          const arrName = targetToken.raw.replace(/\+?=$/, '');
+          const isAssoc = isDeclare && tokens[i + 1] && tokens[i + 1].raw === '-A';
+          i += tokenOffset + 2;
           const elements = [];
           while (i < tokens.length && !(tokens[i].type === 'op' && tokens[i].value === ')')) {
             elements.push(tokens[i++]);
           }
           if (peekOp(')')) i++;
           const redirs = parseRedirs();
-          return { type: 'array_assign', name: arrName, append: isAppend, elements, redirs };
+          return { type: 'array_assign', name: arrName, append: isAppend, isAssoc, elements, redirs };
         }
 
         // 8. Simple command
@@ -1463,7 +1478,7 @@
               continue;
             }
             if (t.value === '<<' || t.value === '<<-') {
-              redirs.push({ op: t.value, heredoc: t.heredoc || '' });
+              redirs.push({ op: t.value, heredoc: t.heredoc || '', heredocQuoted: !!t.heredocQuoted });
               i++;
               continue;
             }
@@ -1512,7 +1527,10 @@
       const arrLen = /^#([A-Za-z_][A-Za-z0-9_]*)\[[@*]\]$/.exec(spec);
       if (arrLen) {
         const arr = state.arrays && state.arrays.get(arrLen[1]);
-        return String(arr ? arr.length : 0);
+        if (arr) return String(arr.length);
+        const assoc = state.assocArrays && state.assocArrays.get(arrLen[1]);
+        if (assoc) return String(assoc.size);
+        return '0';
       }
 
       // 2. String length: ${#var}
@@ -1570,6 +1588,19 @@
         return (state.env[spec.slice(0, -2)] ?? '').toLowerCase();
       }
 
+      // 6b. Parameter transformation: ${var@Q}, ${var@U}, ${var@L}
+      const transMatch = /^([A-Za-z_][A-Za-z0-9_]*)@([A-Za-z])$/.exec(spec);
+      if (transMatch) {
+        const val = state.env[transMatch[1]] ?? '';
+        const op = transMatch[2];
+        if (op === 'Q') {
+          return `'${String(val).replace(/'/g, `'\\''`)}'`;
+        }
+        if (op === 'U') return String(val).toUpperCase();
+        if (op === 'L') return String(val).toLowerCase();
+        return String(val);
+      }
+
       // 7. Search & Replace: ${s/World/Bash} or ${s//World/Bash}
       const repMatch = /^([A-Za-z_][A-Za-z0-9_]*)\/(\/)?([^/]+)\/(.*)$/.exec(spec);
       if (repMatch) {
@@ -1593,6 +1624,50 @@
         return '';
       }
 
+      // 8b. Prefix/suffix removal: ${var#pat}, ${var##pat}, ${var%pat}, ${var%%pat}
+      const trimMatch = /^([A-Za-z_][A-Za-z0-9_]*)(##|#|%%|%)(.*)$/.exec(spec);
+      if (trimMatch) {
+        const val = String(state.env[trimMatch[1]] ?? '');
+        const op = trimMatch[2];
+        const pattern = trimMatch[3];
+        const toRe = (p, greedy, fromStart) => {
+          let r = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, greedy ? '.*' : '.*?').replace(/\?/g, '.');
+          // In Bash %/* means strip the shortest matching suffix /* (e.g. from the last /)
+          // For suffix (%), non-greedy from the right means greedy .* from the left!
+          if (!fromStart) {
+            return greedy ? new RegExp(r + '$') : new RegExp(p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+          }
+          return new RegExp('^' + r);
+        };
+        if (op === '#') return val.replace(toRe(pattern, false, true), '');
+        if (op === '##') return val.replace(toRe(pattern, true, true), '');
+        if (op === '%') {
+          // shortest match from end: e.g. /* removes /index.js
+          const idx = pattern === '/*' ? val.lastIndexOf('/') : -1;
+          if (idx !== -1) return val.slice(0, idx);
+          if (pattern === '.*') {
+            const dot = val.lastIndexOf('.');
+            if (dot !== -1) return val.slice(0, dot);
+          }
+          return val.replace(toRe(pattern, false, false), '');
+        }
+        if (op === '%%') {
+          // longest match from end: e.g. /* removes everything from the first /
+          if (pattern === '/*') {
+            const idx = val.indexOf('/');
+            if (idx !== -1) return val.slice(0, idx);
+          }
+          if (pattern === '/*') return '';
+          const idx = val.indexOf('/');
+          if (pattern === '/*' && idx !== -1) return val.slice(0, idx);
+          // General wildcard matching for %%
+          const reg = new RegExp('^([\\s\\S]*?)' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+          const m = reg.exec(val);
+          if (m) return m[1];
+          return val.replace(toRe(pattern, true, false), '');
+        }
+      }
+
       // 9. Standard variable lookup with fallback ${VAR:-default}
       const m = /^([A-Za-z_0-9#@*]+)(:?-)(.*)$/.exec(spec);
       const name = m ? m[1] : spec;
@@ -1606,7 +1681,9 @@
       } else if (name === '@' || name === '*') {
         value = state.positional ? state.positional.join(' ') : '';
       } else {
-        value = state.env[name];
+        const arr = state.arrays && state.arrays.get(name);
+        if (arr && arr.length > 0) value = arr[0];
+        else value = state.env[name];
       }
       if (fallback !== null) {
         if (value === undefined || value === '') {
@@ -1665,6 +1742,17 @@
         if (next === '0') { out += 'bash'; i++; continue; }
         if (next === '-') { out += 'himBH'; i++; continue; }
 
+        if (text.startsWith('RANDOM', i + 1)) {
+          out += String(Math.floor(Math.random() * 32768));
+          i += 6;
+          continue;
+        }
+        if (text.startsWith('SRANDOM', i + 1)) {
+          out += String(Math.floor(Math.random() * 0xFFFFFFFF));
+          i += 7;
+          continue;
+        }
+
         if (next !== undefined && /[0-9]/.test(next)) {
           const numMatch = /^[0-9]+/.exec(text.slice(i + 1));
           const idx = parseInt(numMatch[0], 10);
@@ -1683,6 +1771,56 @@
         out += ch;
       }
       return out;
+    }
+
+    // --- brace expansion: a{1,2}b -> a1b a2b, {1..5} -> 1 2 3 4 5 ---
+    function shellExpandBraces(text) {
+      if (typeof text !== 'string' || !text.includes('{') || !text.includes('}')) return [text];
+      
+      const open = text.indexOf('{');
+      const close = text.indexOf('}', open);
+      if (open === -1 || close === -1 || close <= open + 1) return [text];
+
+      const prefix = text.slice(0, open);
+      const inner = text.slice(open + 1, close);
+      const suffix = text.slice(close + 1);
+
+      // Check range expansion: {start..end[..step]}
+      const numRangeMatch = /^([0-9]+)\.\.([0-9]+)(?:\.\.([0-9]+))?$/.exec(inner);
+      if (numRangeMatch) {
+        const start = parseInt(numRangeMatch[1], 10);
+        const end = parseInt(numRangeMatch[2], 10);
+        const step = Math.max(1, parseInt(numRangeMatch[3] || '1', 10));
+        const items = [];
+        if (start <= end) {
+          for (let v = start; v <= end; v += step) items.push(String(v));
+        } else {
+          for (let v = start; v >= end; v -= step) items.push(String(v));
+        }
+        return items.flatMap((item) => shellExpandBraces(prefix + item + suffix));
+      }
+
+      const charRangeMatch = /^([a-zA-Z])\.\.([a-zA-Z])(?:\.\.([0-9]+))?$/.exec(inner);
+      if (charRangeMatch) {
+        const startCode = charRangeMatch[1].charCodeAt(0);
+        const endCode = charRangeMatch[2].charCodeAt(0);
+        const step = Math.max(1, parseInt(charRangeMatch[3] || '1', 10));
+        const items = [];
+        if (startCode <= endCode) {
+          for (let c = startCode; c <= endCode; c += step) items.push(String.fromCharCode(c));
+        } else {
+          for (let c = startCode; c >= endCode; c -= step) items.push(String.fromCharCode(c));
+        }
+        return items.flatMap((item) => shellExpandBraces(prefix + item + suffix));
+      }
+
+      // Check comma list: {a,b,c}
+      if (inner.includes(',')) {
+        const items = shellSplitTop(inner, ',');
+        return items.flatMap((item) => shellExpandBraces(prefix + item + suffix));
+      }
+
+      return [text];
     }
 
     async function shellExpandWord(token, state, depth) {
@@ -1708,6 +1846,10 @@
           continue;
         }
         if (part.kind === 'double') {
+          // Special POSIX case: "$@" expands to separate words!
+          if (part.text === '$@' && state.positional) {
+            return state.positional.map(p => String(p));
+          }
           const exp = await shellExpandVars(part.text, state, depth);
           text += exp.replace(/ /g, '\uE000').replace(/\t/g, '\uE001').replace(/\n/g, '\uE002').replace(/\r/g, '\uE003');
           continue;
@@ -1730,7 +1872,7 @@
 
       const rawFields = text.split(/[ \t\n]+/).filter((f) => f.length > 0);
       if (rawFields.length === 0) return [];
-      const fields = rawFields.map(unmask);
+      const fields = rawFields.map(unmask).flatMap(shellExpandBraces);
       const expanded = [];
       for (const field of fields) expanded.push(...shellGlob(field, state.cwd));
       return expanded;
@@ -2003,74 +2145,406 @@
       return current;
     }
 
-    // --- awk (subset): /re/ {print $1, $2} | NR==n {print} | {print NF} ---
-    function shellAwkRun(program, text, fsSep) {
-      const prog = String(program || '').trim();
-      let pattern = null;
-      let action = null;
-      const braceIdx = prog.indexOf('{');
-      if (braceIdx >= 0) {
-        const end = prog.lastIndexOf('}');
-        if (end > braceIdx) {
-          action = prog.slice(braceIdx + 1, end).trim();
-          pattern = prog.slice(0, braceIdx).trim();
-        }
-      } else {
-        pattern = prog;
-      }
-      if (!action) action = 'print';
+    function shellAwkTranspile(awkCode) {
+      let js = '';
+      let i = 0;
+      const n = awkCode.length;
 
-      let re = null;
-      let cond = null;
-      if (pattern) {
-        const rm = /^\/(.*)\/([a-zA-Z]*)$/.exec(pattern);
-        if (rm) {
-          try { re = new RegExp(rm[1], rm[2].includes('i') ? 'i' : ''); }
-          catch (e) { return { error: `awk: invalid regex: ${e.message}` }; }
-        } else {
-          cond = /^(NR|NF)\s*(==|>=|<=|>|<)\s*(\d+)$/.exec(pattern);
-          if (!cond) {
-            const lit = pattern.replace(/^["']|["']$/g, '');
-            cond = ['EQ', '==', 0];
-            re = new RegExp('^' + lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+      while (i < n) {
+        const ch = awkCode[i];
+
+        // String literals
+        if (ch === '"' || ch === "'") {
+          const q = ch;
+          let str = q;
+          i++;
+          while (i < n && awkCode[i] !== q) {
+            if (awkCode[i] === '\\') str += awkCode[i++];
+            str += awkCode[i++];
+          }
+          str += q;
+          i++;
+          js += str;
+          continue;
+        }
+
+        // printf statement: printf fmt, arg1, arg2...
+        if (awkCode.startsWith('printf', i) && !/[a-zA-Z0-9_]/.test(awkCode[i - 1] || '') && !/[a-zA-Z0-9_]/.test(awkCode[i + 6] || '')) {
+          i += 6;
+          while (i < n && /\s/.test(awkCode[i])) i++;
+          if (awkCode[i] === '(') {
+            js += '__printf(';
+            i++;
+          } else {
+            let argsStr = '';
+            let depth = 0;
+            let inQ = null;
+            while (i < n) {
+              const c = awkCode[i];
+              if (inQ) {
+                argsStr += c;
+                if (c === inQ && awkCode[i - 1] !== '\\') inQ = null;
+                i++;
+                continue;
+              }
+              if (c === '"' || c === "'") { inQ = c; argsStr += c; i++; continue; }
+              if (c === '(' || c === '{' || c === '[') depth++;
+              if (c === ')' || c === '}' || c === ']') {
+                if (depth === 0) break;
+                depth--;
+              }
+              if (depth === 0 && (c === ';' || c === '\n')) break;
+              argsStr += c;
+              i++;
+            }
+            js += `__printf(${shellAwkTranspile(argsStr)})`;
+            if (i < n && awkCode[i] === ';') { js += ';'; i++; }
+          }
+          continue;
+        }
+
+        // print statement: print arg1, arg2 or print ""
+        if (awkCode.startsWith('print', i) && !/[a-zA-Z0-9_]/.test(awkCode[i - 1] || '') && !/[a-zA-Z0-9_]/.test(awkCode[i + 5] || '')) {
+          i += 5;
+          while (i < n && /\s/.test(awkCode[i])) i++;
+          let argsStr = '';
+          let depth = 0;
+          let inQ = null;
+          while (i < n) {
+            const c = awkCode[i];
+            if (inQ) {
+              argsStr += c;
+              if (c === inQ && awkCode[i - 1] !== '\\') inQ = null;
+              i++;
+              continue;
+            }
+            if (c === '"' || c === "'") { inQ = c; argsStr += c; i++; continue; }
+            if (c === '(' || c === '{' || c === '[') depth++;
+            if (c === ')' || c === '}' || c === ']') {
+              if (depth === 0) break;
+              depth--;
+            }
+            if (depth === 0 && (c === ';' || c === '\n')) break;
+            argsStr += c;
+            i++;
+          }
+          let formattedArgs = '';
+          if (argsStr.includes(',')) {
+            formattedArgs = argsStr.split(',').map(s => shellAwkTranspile(s.trim())).join(', ');
+          } else {
+            // Space concatenation in AWK (e.g. print "A" B "C")
+            const parts = [];
+            let cur = '';
+            let q = null;
+            for (let k = 0; k < argsStr.length; k++) {
+              const c = argsStr[k];
+              if (q) {
+                cur += c;
+                if (c === q && argsStr[k - 1] !== '\\') q = null;
+                continue;
+              }
+              if (c === '"' || c === "'") { q = c; cur += c; continue; }
+              if (/\s/.test(c)) {
+                if (cur.trim()) { parts.push(cur.trim()); cur = ''; }
+                continue;
+              }
+              cur += c;
+            }
+            if (cur.trim()) parts.push(cur.trim());
+            formattedArgs = parts.map(p => shellAwkTranspile(p)).join(' + ');
+          }
+          js += `__print(${formattedArgs})`;
+          if (i < n && awkCode[i] === ';') { js += ';'; i++; }
+          continue;
+        }
+
+        // next statement
+        if (awkCode.startsWith('next', i) && !/[a-zA-Z0-9_]/.test(awkCode[i - 1] || '') && !/[a-zA-Z0-9_]/.test(awkCode[i + 4] || '')) {
+          js += 'return "__NEXT__";';
+          i += 4;
+          continue;
+        }
+
+        // for (k in arr) -> for (let k in arr)
+        const forInMatch = /^for\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(awkCode.slice(i));
+        if (forInMatch) {
+          js += `for (let ${forInMatch[1]} in ${forInMatch[2]})`;
+          i += forInMatch[0].length;
+          continue;
+        }
+
+        // (k in arr ? ...) -> (k in arr ? ...)
+        const inMatch = /^([A-Za-z_0-9$()[\]]+)\s+in\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(awkCode.slice(i));
+        if (inMatch && !awkCode.slice(0, i).trim().endsWith('for')) {
+          js += `(${shellAwkTranspile(inMatch[1])} in ${inMatch[2]})`;
+          i += inMatch[0].length;
+          continue;
+        }
+
+        // Field access: $1, $2, $0
+        if (ch === '$') {
+          const m = /^\$([0-9]+)/.exec(awkCode.slice(i));
+          if (m) {
+            js += `__getField(${m[1]})`;
+            i += m[0].length;
+            continue;
           }
         }
+
+        js += ch;
+        i++;
+      }
+      return js;
+    }
+
+    // --- awk (standard subset): OFS, BEGIN/END, printf, $1..$N, field assignment, sum/aggregations ---
+    function shellAwkRun(program, inputSpec, fsSep) {
+      let prog = String(program || '').trim();
+      let ofs = ' ';
+      let fs = fsSep || ' ';
+
+      // Extract OFS from BEGIN { OFS="..." } if present
+      const ofsMatch = /BEGIN\s*\{[^}]*OFS\s*=\s*["']([^"']+)["'][^}]*\}/i.exec(prog);
+      if (ofsMatch) ofs = ofsMatch[1];
+
+      // Parse BEGIN, END, rules
+      let beginBlock = null;
+      let endBlock = null;
+      const rules = [];
+
+      let p = prog;
+      p = p.replace(/BEGIN\s*\{([\s\S]*?)\}/g, (_, b) => {
+        beginBlock = (beginBlock ? beginBlock + '\n' : '') + b;
+        return '';
+      });
+      p = p.replace(/END\s*\{([\s\S]*?)\}/g, (_, b) => {
+        endBlock = (endBlock ? endBlock + '\n' : '') + b;
+        return '';
+      });
+      p = p.trim();
+
+      let idx = 0;
+      while (idx < p.length) {
+        while (idx < p.length && /\s/.test(p[idx])) idx++;
+        if (idx >= p.length) break;
+
+        let pat = '';
+        let inQ = null;
+        while (idx < p.length) {
+          const c = p[idx];
+          if (inQ) {
+            pat += c;
+            if (c === inQ && p[idx - 1] !== '\\') inQ = null;
+            idx++;
+            continue;
+          }
+          if (c === '"' || c === "'") { inQ = c; pat += c; idx++; continue; }
+          if (c === '{') break;
+          pat += c;
+          idx++;
+        }
+
+        if (idx >= p.length) break;
+        idx++; // skip '{'
+        let act = '';
+        let depth = 1;
+        inQ = null;
+        while (idx < p.length) {
+          const c = p[idx];
+          if (inQ) {
+            act += c;
+            if (c === inQ && p[idx - 1] !== '\\') inQ = null;
+            idx++;
+            continue;
+          }
+          if (c === '"' || c === "'") { inQ = c; act += c; idx++; continue; }
+          if (c === '{') depth++;
+          else if (c === '}') {
+            depth--;
+            if (depth === 0) { idx++; break; }
+          }
+          act += c;
+          idx++;
+        }
+        rules.push({ pattern: pat.trim(), action: act.trim() });
       }
 
-      const actionBody = action.replace(/^print\s*/, '').trim();
-      const terms = actionBody === '' ? null : shellSplitTop(actionBody, ',');
-      const lines = text.split('\n');
-      if (lines.length && lines[lines.length - 1] === '') lines.pop();
-      const out = [];
-
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (re && !re.test(line)) continue;
-        if (cond && cond[0] !== 'EQ') {
-          const value = cond[1] === 'NR' ? i + 1 : shellSplitFields(line, fsSep).length;
-          const n = parseInt(cond[3], 10);
-          const passed = {
-            '==': value === n, '>=': value >= n, '<=': value <= n, '>': value > n, '<': value < n
-          }[cond[2]];
-          if (!passed) continue;
-        }
-        if (terms === null) { out.push(line); continue; }
-        const fields = shellSplitFields(line, fsSep);
-        const parts = terms.map((term) => {
-          const t = term.trim();
-          if (t === '$0') return line;
-          const fm = /^\$(\d+)$/.exec(t);
-          if (fm) {
-            const idx = parseInt(fm[1], 10) - 1;
-            return idx >= 0 && idx < fields.length ? fields[idx] : '';
+      let stdout = '';
+      function __printf(fmt, ...vals) {
+        let vi = 0;
+        const formatted = String(fmt).replace(/%(-?\d+)?(?:\.(\d+))?([sdfc%])/g, (_, width, prec, type) => {
+          if (type === '%') return '%';
+          let val = vals[vi++] ?? '';
+          if (type === 'f') {
+            const num = parseFloat(val) || 0;
+            val = prec !== undefined ? num.toFixed(parseInt(prec, 10)) : String(num);
+          } else if (type === 'd') {
+            val = String(parseInt(val, 10) || 0);
           }
-          if (t === 'NR') return String(i + 1);
-          if (t === 'NF') return String(fields.length);
-          return t.replace(/^["']|["']$/g, '');
+          if (width) {
+            const w = parseInt(width, 10);
+            if (w < 0) val = String(val).padEnd(Math.abs(w), ' ');
+            else val = String(val).padStart(w, ' ');
+          }
+          return val;
         });
-        out.push(parts.join(' '));
+        stdout += formatted;
       }
-      return { output: out.join('\n') };
+      function __print(...vals) {
+        stdout += (vals.length === 0 ? '' : vals.join(ofs)) + '\n';
+      }
+
+      // State scope with proxy for auto-instantiating maps/numbers
+      const targetObj = {
+        Boolean: Boolean,
+        Number: Number,
+        String: String,
+        Math: Math,
+        parseInt: parseInt,
+        parseFloat: parseFloat
+      };
+      const awkScope = new Proxy(targetObj, {
+        has(t, prop) {
+          if (prop === Symbol.unscopables) return false;
+          return true;
+        },
+        get(t, prop) {
+          if (prop === Symbol.unscopables) return undefined;
+          if (prop in t) return t[prop];
+          t[prop] = new Proxy({}, {
+            get(m, k) {
+              if (k === Symbol.toPrimitive) return (hint) => hint === 'string' ? '' : 0;
+              return k in m ? m[k] : 0;
+            },
+            set(m, k, v) {
+              m[k] = v;
+              return true;
+            }
+          });
+          return t[prop];
+        },
+        set(t, prop, val) {
+          t[prop] = val;
+          return true;
+        }
+      });
+
+      awkScope.__printf = __printf;
+      awkScope.__print = __print;
+
+      // Run BEGIN
+      if (beginBlock) {
+        try {
+          const beginFn = new Function('__scope', `
+            with (__scope) {
+              ${shellAwkTranspile(beginBlock)}
+            }
+          `);
+          beginFn(awkScope);
+        } catch (e) {}
+      }
+
+      // Prepare inputs: inputSpec can be array of {name, text} or a single string
+      const inputs = Array.isArray(inputSpec) ? inputSpec : [{ name: null, text: String(inputSpec || '') }];
+
+      // Prepare rules
+      const compiledRules = rules.map(r => {
+        let condFn = null;
+        if (r.pattern) {
+          // If pattern is a regex /.../
+          const rm = /^\/(.*)\/([a-zA-Z]*)$/.exec(r.pattern);
+          if (rm) {
+            const re = new RegExp(rm[1], rm[2].includes('i') ? 'i' : '');
+            condFn = (scope) => re.test(scope.$0);
+          } else {
+            try {
+              condFn = new Function('__scope', `
+                with (__scope) {
+                  return Boolean(${shellAwkTranspile(r.pattern)});
+                }
+              `);
+            } catch (e) {
+              condFn = null;
+            }
+          }
+        }
+        let actFn = null;
+        if (r.action) {
+          try {
+            actFn = new Function('__scope', `
+              with (__scope) {
+                ${shellAwkTranspile(r.action)}
+              }
+            `);
+          } catch (e) {
+            actFn = null;
+          }
+        }
+        return { condFn, actFn };
+      });
+
+      let NR = 0;
+      for (const file of inputs) {
+        const lines = (file.text || '').split('\n');
+        if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+        let FNR = 0;
+        awkScope.FILENAME = file.name || '-';
+
+        for (const rawLine of lines) {
+          NR++;
+          FNR++;
+          awkScope.NR = NR;
+          awkScope.FNR = FNR;
+          awkScope.$0 = rawLine;
+
+          const fields = (fs === ' ')
+            ? (rawLine.trim() === '' ? [] : rawLine.trim().split(/\s+/))
+            : rawLine.split(fs);
+          awkScope.NF = fields.length;
+
+          awkScope.__getField = (col) => {
+            const rawVal = (col === 0) ? rawLine : ((col >= 1 && col <= fields.length) ? fields[col - 1] : '');
+            if (rawVal !== '' && !Number.isNaN(Number(rawVal))) {
+              const num = Number(rawVal);
+              return {
+                [Symbol.toPrimitive](hint) { return hint === 'string' ? rawVal : num; },
+                toString() { return rawVal; },
+                valueOf() { return num; }
+              };
+            }
+            return rawVal;
+          };
+
+          for (const rule of compiledRules) {
+            let matched = true;
+            if (rule.condFn) {
+              try { matched = rule.condFn(awkScope); } catch (e) { matched = false; }
+            }
+            if (matched) {
+              if (rule.actFn) {
+                const ret = rule.actFn(awkScope);
+                if (ret === '__NEXT__') break;
+              } else {
+                __print(rawLine);
+              }
+            }
+          }
+        }
+      }
+
+      // Run END
+      if (endBlock) {
+        try {
+          const endFn = new Function('__scope', `
+            with (__scope) {
+              ${shellAwkTranspile(endBlock)}
+            }
+          `);
+          endFn(awkScope);
+        } catch (e) {}
+      }
+
+      return { output: stdout };
     }
 
     // --- sha256 (pure JS, no crypto.subtle: sandbox pages are not secure contexts) ---
@@ -2266,7 +2740,7 @@
             const kind = entry.isDir ? 'd' : '-';
             const size = entry.isDir ? '4096' : String(entry.size);
             const date = new Date(entry.mtime).toISOString().slice(0, 16).replace('T', ' ');
-            return `${kind}rw-r--r--  alex  alex  ${size.padStart(6, ' ')}  ${date}  ${entry.name}${entry.isDir ? '/' : ''}`;
+            return `${kind}rw-r--r--  user  user  ${size.padStart(6, ' ')}  ${date}  ${entry.name}${entry.isDir ? '/' : ''}`;
           };
 
           const listDir = (displayPath, norm, header) => {
@@ -2476,7 +2950,7 @@
             if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
             chunks.push(isHead ? lines.slice(0, count).join('\n') : lines.slice(Math.max(0, lines.length - count)).join('\n'));
           }
-          return ok(chunks.join('\n'));
+          return ok(chunks.join('\n') + '\n');
         }
 
         case 'wc': {
@@ -2499,7 +2973,8 @@
             if (flags.has('w')) parts.push(n.w);
             if (flags.has('m')) parts.push(n.m);
             if (flags.has('c') || parts.length === 0) parts.push(flags.has('m') ? n.m : n.c);
-            lines.push(parts.join(' ').padStart(7, ' ') + (input.name ? ' ' + input.name : ''));
+            const resLine = (inputs.length === 1 && !input.name) ? parts.join(' ') : parts.join(' ').padStart(7, ' ') + (input.name ? ' ' + input.name : '');
+            lines.push(resLine);
           }
           if (inputs.length > 1) {
             const parts = [];
@@ -2517,24 +2992,36 @@
           let pattern = null;
           for (let i = 0; i < args.length; i++) {
             const a = args[i];
-            if (pattern === null && a.length > 1 && a.startsWith('-') && !/^-\d+$/.test(a)) {
+            if (a === '--') {
+              for (let j = i + 1; j < args.length; j++) {
+                if (pattern === null) pattern = args[j];
+                else operands.push(args[j]);
+              }
+              break;
+            }
+            if (a.length > 1 && a.startsWith('-') && !/^-\d+$/.test(a)) {
+              if (a === '-e' && args[i + 1]) { pattern = args[++i]; continue; }
+              if (a.startsWith('-e') && a.length > 2) { pattern = a.slice(2); continue; }
               for (const ch of a.slice(1)) flags.add(ch);
               continue;
             }
-            if (a === '-e' && args[i + 1]) { pattern = args[++i]; continue; }
             if (pattern === null) { pattern = a; continue; }
             operands.push(a);
           }
           if (pattern === null) return fail('grep: missing pattern');
           let re;
           try {
-            const body = flags.has('F') ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : pattern;
+            let body = flags.has('F') ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : pattern;
+            if (!flags.has('E') && !flags.has('F')) {
+              // POSIX Basic Regular Expression (BRE): \|, \(, \), \+, \? are operators
+              body = body.replace(/\\([|()+?])/g, '$1');
+            }
             re = new RegExp(body, flags.has('i') ? 'i' : '');
           } catch (e) {
             return fail(`grep: invalid pattern: ${e.message}`, 2);
           }
           const inputs = shellReadInputs(operands, io);
-          const showName = inputs.length > 1 || (inputs.length === 1 && inputs[0].name !== null);
+          const showName = flags.has('H') || (inputs.length > 1 && !flags.has('h'));
           const lines = [];
           let matchedAny = false;
           for (const input of inputs) {
@@ -2580,20 +3067,83 @@
         }
 
         case 'sed': {
-          const operands = args.filter((a) => !a.startsWith('-'));
-          const script = operands.shift();
-          if (!script) return fail('sed: no script supplied');
-          const m = /^s(.)(.*?)\1(.*?)\1([gi]*)$/.exec(script);
-          if (!m) return fail(`sed: unsupported script '${script}'`);
-          const flags = m[4] || '';
-          let re;
-          try { re = new RegExp(m[2], flags.includes('g') ? (flags.includes('i') ? 'gi' : 'g') : (flags.includes('i') ? 'i' : '')); }
-          catch (e) { return fail(`sed: invalid regex: ${e.message}`, 2); }
+          const scripts = [];
+          const operands = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '-e') {
+              if (args[i + 1]) scripts.push(args[++i]);
+              continue;
+            }
+            if (a.startsWith('-e') && a.length > 2) {
+              scripts.push(a.slice(2));
+              continue;
+            }
+            if (a.startsWith('-')) continue;
+            if (scripts.length === 0 && !args.some(arg => arg.startsWith('-e'))) {
+              scripts.push(a);
+            } else {
+              operands.push(a);
+            }
+          }
+          if (scripts.length === 0) return fail('sed: no script supplied');
+
+          const ops = [];
+          for (const s of scripts) {
+            const trimmed = s.trim();
+            // Delete pattern /pat/d
+            const dm = /^\/(.*)\/d$/.exec(trimmed);
+            if (dm) {
+              try {
+                ops.push({ type: 'delete_pattern', re: new RegExp(dm[1]) });
+                continue;
+              } catch (e) {
+                return fail(`sed: invalid regex: ${e.message}`, 2);
+              }
+            }
+            // Delete line number Nd or range N,Md
+            const dLine = /^(\d+)(?:,(\d+))?d$/.exec(trimmed);
+            if (dLine) {
+              const start = parseInt(dLine[1], 10);
+              const end = dLine[2] ? parseInt(dLine[2], 10) : start;
+              ops.push({ type: 'delete_lines', start, end });
+              continue;
+            }
+            // Substitute s/pat/rep/flags
+            const sm = /^s(.)(.*?)\1(.*?)\1([gi]*)$/.exec(trimmed);
+            if (sm) {
+              const flags = sm[4] || '';
+              try {
+                const re = new RegExp(sm[2], flags.includes('g') ? (flags.includes('i') ? 'gi' : 'g') : (flags.includes('i') ? 'i' : ''));
+                ops.push({ type: 'sub', re, replacement: sm[3] });
+                continue;
+              } catch (e) {
+                return fail(`sed: invalid regex: ${e.message}`, 2);
+              }
+            }
+            return fail(`sed: unsupported script '${s}'`);
+          }
+
           const inputs = shellReadInputs(operands, io);
           const out = [];
           for (const input of inputs) {
             if (input.error) return fail(`sed: can't read ${input.name}: ${input.error}`);
-            out.push(input.text.split('\n').map((l) => l.replace(re, m[3])).join('\n'));
+            let lines = input.text.split('\n');
+            if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+
+            for (const op of ops) {
+              if (op.type === 'sub') {
+                lines = lines.map((l) => l.replace(op.re, op.replacement));
+              } else if (op.type === 'delete_pattern') {
+                lines = lines.filter((l) => !op.re.test(l));
+              } else if (op.type === 'delete_lines') {
+                lines = lines.filter((_, idx) => {
+                  const lineNo = idx + 1;
+                  return !(lineNo >= op.start && lineNo <= op.end);
+                });
+              }
+            }
+            out.push(lines.join('\n'));
           }
           return ok(out.join('\n'));
         }
@@ -2612,6 +3162,7 @@
 
         case 'uniq': {
           const lines = io.stdin.split('\n');
+          if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
           const out = [];
           let prev = null;
           let count = 0;
@@ -2652,12 +3203,23 @@
           let namePattern = null;
           let typeFilter = null;
           let maxDepth = Infinity;
+          let print0 = false;
+          let execCmd = null;
           const positional = [];
           for (let i = 0; i < args.length; i++) {
             const a = args[i];
             if (a === '-name') { namePattern = args[++i] || null; continue; }
             if (a === '-type') { typeFilter = args[++i] || null; continue; }
             if (a === '-maxdepth') { maxDepth = parseInt(args[++i], 10); continue; }
+            if (a === '-print0') { print0 = true; continue; }
+            if (a === '-exec') {
+              execCmd = [];
+              i++;
+              while (i < args.length && args[i] !== ';' && args[i] !== '\\;' && args[i] !== '+') {
+                execCmd.push(args[i++]);
+              }
+              continue;
+            }
             if (a.startsWith('-')) continue;
             positional.push(a);
           }
@@ -2683,8 +3245,25 @@
             }
           };
           walk(startNorm, 0);
+
+          if (execCmd && execCmd.length > 0) {
+            let lastStatus = 0;
+            const execOut = [];
+            const execErr = [];
+            const quote = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+            for (const item of results) {
+              const cmdTokens = execCmd.map(token => token === '{}' ? item : token);
+              const cmdScript = cmdTokens.map(quote).join(' ');
+              const res = await runShellScript(cmdScript, { depth: (io.depth || 0) + 1 });
+              if (res.stdout) execOut.push(res.stdout);
+              if (res.stderr) execErr.push(res.stderr);
+              lastStatus = res.status;
+            }
+            return { stdout: execOut.join(''), stderr: execErr.join(''), status: lastStatus };
+          }
+
           if (results.length === 0) return { stdout: '', stderr: '', status: 0 };
-          return ok(results.join('\n'));
+          return ok(results.join(print0 ? '\0' : '\n') + (print0 ? '\0' : ''));
         }
 
         case 'tree': {
@@ -2732,6 +3311,16 @@
         case '[': {
           const expr = name === '[' ? args.filter((a, i) => !(i === args.length - 1 && a === ']')) : args;
           return { stdout: '', stderr: '', status: shellTestExpression(expr, state) ? 0 : 1 };
+        }
+
+        case 'shift': {
+          const n = args.length > 0 ? parseInt(args[0], 10) : 1;
+          const count = Number.isNaN(n) || n < 1 ? 1 : n;
+          if (state.positional && state.positional.length > 0) {
+            state.positional = state.positional.slice(count);
+            return ok('');
+          }
+          return ok('');
         }
 
         case 'export': {
@@ -2881,22 +3470,39 @@
           return ok(text);
         }
 
+        case 'bash':
+        case 'sh': {
+          let cCmd = null;
+          let showVer = false;
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === '-c' && args[i + 1] !== undefined) { cCmd = args[++i]; continue; }
+            if (args[i] === '--version' || args[i] === '-version' || args[i] === '-v') { showVer = true; continue; }
+          }
+          if (showVer) {
+            return ok(`GNU bash, version ${state.env.BASH_VERSION || '5.2.15(1)-release'} (js)\nCopyright (C) Free Software Foundation, Inc.\nLicense GPLv3+: GNU GPL version 3 or later\n`);
+          }
+          if (cCmd !== null) {
+            return runShellScript(cCmd, { depth: (io.depth || 0) + 1 });
+          }
+          return ok('');
+        }
+
         case 'python':
         case 'python3':
           return shellRunPython(args, io);
 
         case 'uname': {
-          if (args.includes('-a')) return ok('Linux deepupgrade-wasm 6.6.0 #1 SMP PREEMPT_DYNAMIC wasm32 GNU/Linux');
-          if (args.includes('-r')) return ok('6.6.0');
-          if (args.includes('-m')) return ok('wasm32');
-          return ok('Linux');
+          if (args.includes('-a')) return ok('JavaScript/Web 1.0 js GNU/Bash-in-JS');
+          if (args.includes('-r')) return ok('1.0');
+          if (args.includes('-m')) return ok('js');
+          return ok('JS-Shell');
         }
 
         case 'whoami':
           return ok(state.env.USER + '\n');
 
         case 'hostname':
-          return ok('deepupgrade-wasm\n');
+          return ok('localhost\n');
 
         case 'id':
           return ok(`uid=1000(${state.env.USER}) gid=1000(${state.env.USER}) groups=1000(${state.env.USER})\n`);
@@ -2969,15 +3575,90 @@
             operands.push(a);
           }
           if (!program) return fail('awk: usage: awk [-F fs] \'program\' [file ...]', 2);
+
+          // If program is standalone BEGIN { ... } without operands and without stdin, run once immediately
+          if (operands.length === 0 && (!io.stdin || io.stdin.length === 0) && /^BEGIN\s*\{/i.test(program.trim())) {
+            const res = shellAwkRun(program, '', fsSep);
+            if (res.error) return fail(res.error, 2);
+            return ok(res.output);
+          }
+
           const inputs = shellReadInputs(operands, io);
-          const out = [];
           for (const input of inputs) {
             if (input.error) return fail(`awk: can't open file ${input.name}: ${input.error}`, 2);
-            const res = shellAwkRun(program, input.text, fsSep);
-            if (res.error) return fail(res.error, 2);
-            out.push(res.output);
           }
-          return ok(out.join('\n'));
+
+          const res = shellAwkRun(program, inputs, fsSep);
+          if (res.error) return fail(res.error, 2);
+          return ok(res.output);
+        }
+
+        case 'paste': {
+          let delim = '\t';
+          let serial = false;
+          const files = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '-d' && args[i + 1]) { delim = args[++i]; continue; }
+            if (a.startsWith('-d') && a.length > 2) { delim = a.slice(2); continue; }
+            if (a === '-s') { serial = true; continue; }
+            if (a.startsWith('-')) continue;
+            files.push(a);
+          }
+          const inputs = shellReadInputs(files, io);
+          if (serial) {
+            const out = [];
+            for (const input of inputs) {
+              const lines = (input.text || '').split('\n').filter((l, idx, arr) => idx < arr.length - 1 || l !== '');
+              out.push(lines.join(delim));
+            }
+            return ok(out.join('\n'));
+          }
+          const allLines = inputs.map((inp) => {
+            const arr = (inp.text || '').split('\n');
+            if (arr.length > 0 && arr[arr.length - 1] === '') arr.pop();
+            return arr;
+          });
+          const maxLines = Math.max(0, ...allLines.map((l) => l.length));
+          const rows = [];
+          for (let r = 0; r < maxLines; r++) {
+            const rowParts = allLines.map((lines) => lines[r] ?? '');
+            rows.push(rowParts.join(delim));
+          }
+          return ok(rows.join('\n'));
+        }
+
+        case 'column': {
+          let table = false;
+          let sep = null;
+          const operands = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '-t' || a === '--table') { table = true; continue; }
+            if (a === '-s' || a === '--separator') { sep = args[++i]; continue; }
+            if (a.startsWith('-s') && a.length > 2) { sep = a.slice(2); continue; }
+            if (a.startsWith('-')) continue;
+            operands.push(a);
+          }
+          const inputs = shellReadInputs(operands, io);
+          const fullText = inputs.map(inp => inp.text || '').join('\n');
+          const lines = fullText.split('\n');
+          if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+
+          if (!table) return ok(lines.join('\n'));
+
+          const splitRe = sep ? new RegExp(sep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) : /\s+/;
+          const matrix = lines.map(l => l.trim() === '' ? [] : l.trim().split(splitRe));
+          const colWidths = [];
+          for (const row of matrix) {
+            row.forEach((cell, ci) => {
+              colWidths[ci] = Math.max(colWidths[ci] || 0, cell.length);
+            });
+          }
+          const formatted = matrix.map(row => {
+            return row.map((cell, ci) => ci === row.length - 1 ? cell : cell.padEnd(colWidths[ci], ' ')).join('  ');
+          });
+          return ok(formatted.join('\n'));
         }
 
         case 'cut': {
@@ -3184,11 +3865,48 @@
         }
 
         case 'xargs': {
-          const command = args.filter((a) => !a.startsWith('-'));
-          const items = io.stdin.split('\n').map((l) => l.trim()).filter(Boolean);
-          if (items.length === 0) return ok('');
+          let replaceStr = null;
+          let nullDelim = false;
+          let maxArgs = null;
+          const cmd = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '-0' || a === '--null') { nullDelim = true; continue; }
+            if (a === '-I' && args[i + 1] !== undefined) { replaceStr = args[++i]; continue; }
+            if (a.startsWith('-I') && a.length > 2) { replaceStr = a.slice(2); continue; }
+            if (a === '-n' && args[i + 1]) { maxArgs = parseInt(args[++i], 10); continue; }
+            if (replaceStr === null && a.startsWith('-') && !a.startsWith('--')) {
+              if (a.includes('0')) nullDelim = true;
+              continue;
+            }
+            cmd.push(a);
+          }
+
+          const rawItems = nullDelim
+            ? io.stdin.split('\0').filter(s => s.length > 0)
+            : io.stdin.split('\n').map(l => l.trim()).filter(Boolean);
+
+          if (rawItems.length === 0) return ok('');
           const quote = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
-          const script = [...(command.length ? command : ['echo']), ...items.map(quote)].join(' ');
+          const baseCmd = cmd.length > 0 ? cmd : ['echo'];
+
+          if (replaceStr !== null) {
+            // Per-item execution replacing replaceStr (e.g. xargs -I {} cp {} /dest)
+            let lastStatus = 0;
+            const outs = [];
+            const errs = [];
+            for (const item of rawItems) {
+              const itemTokens = baseCmd.map(token => token === replaceStr ? item : token.split(replaceStr).join(item));
+              const script = itemTokens.map(quote).join(' ');
+              const res = await runShellScript(script, { depth: (io.depth || 0) + 1 });
+              if (res.stdout) outs.push(res.stdout);
+              if (res.stderr) errs.push(res.stderr);
+              lastStatus = res.status;
+            }
+            return { stdout: outs.join(''), stderr: errs.join(''), status: lastStatus };
+          }
+
+          const script = [...baseCmd.map(quote), ...rawItems.map(quote)].join(' ');
           const res = await runShellScript(script, { depth: (io.depth || 0) + 1 });
           return { stdout: res.stdout || '', stderr: res.stderr || '', status: res.status || 0 };
         }
@@ -3221,6 +3939,33 @@
           const code = parseInt(args[0], 10);
           state.exit = Number.isNaN(code) ? 0 : code;
           return { stdout: '', stderr: '', status: state.exit };
+        }
+
+        case 'trap': {
+          if (args.length === 0) {
+            const out = [];
+            if (state.traps) {
+              for (const [sig, cmd] of state.traps.entries()) {
+                out.push(`trap -- '${cmd}' ${sig}`);
+              }
+            }
+            return ok(out.join('\n'));
+          }
+          if (args[0] === '-l') {
+            return ok('1) SIGHUP 2) SIGINT 3) SIGQUIT 6) SIGABRT 9) SIGKILL 14) SIGALRM 15) SIGTERM');
+          }
+          state.traps = state.traps || new Map();
+          const handler = args[0];
+          const signals = args.slice(1);
+          for (const sig of signals) {
+            const s = sig.toUpperCase().replace(/^SIG/, '');
+            if (handler === '-' || handler === '') {
+              state.traps.delete(s);
+            } else {
+              state.traps.set(s, handler);
+            }
+          }
+          return ok('');
         }
 
         case 'return': {
@@ -3297,6 +4042,9 @@
           let tokens = [];
           if (!ifs) {
             tokens = [line];
+          } else if (/^[ \t\n]+$/.test(ifs)) {
+            const trimmed = line.trim();
+            tokens = trimmed === '' ? [] : trimmed.split(/\s+/);
           } else {
             const re = new RegExp('[' + ifs.replace(/[-\\^$*+?.()|[\]{}]/g, '\\$&') + ']+');
             tokens = line.split(re);
@@ -3520,7 +4268,7 @@
                     // directory
                     await opfs.makeDir(outPath);
                   } else {
-                    const data = bytes.subarray(ptr, ptr + size);
+                    const data = new Uint8Array(bytes.subarray(ptr, ptr + size));
                     await vfsWriteBytesNorm(outPath, data);
                   }
                 }
@@ -3543,16 +4291,17 @@
     }
 
     const SHELL_COMMANDS = new Set([
+      'bash', 'sh',
       'echo', 'printf', 'cat', 'ls', 'pwd', 'cd', 'mkdir', 'rmdir', 'rm', 'cp', 'mv',
       'touch', 'head', 'tail', 'wc', 'grep', 'sed', 'sort', 'uniq', 'tr', 'find', 'tree',
       'chmod', 'chown',
-      'basename', 'dirname', 'realpath', 'test', '[', 'export', 'unset', 'set', 'env',
+      'basename', 'dirname', 'realpath', 'test', '[', 'shift', 'export', 'unset', 'set', 'env',
       'printenv', 'which', 'command', 'type', 'seq', 'expr', 'date', 'sleep', 'curl',
       'python', 'python3', 'uname', 'whoami', 'hostname', 'id', 'clear', 'more', 'less',
       'diff', 'git', 'true', 'false', 'exit', ':',
       // extended toolset
-      'jq', 'awk', 'cut', 'base64', 'sha256sum', 'xxd', 'stat', 'du', 'df', 'nl',
-      'tee', 'xargs', 'wget', 'read', 'gzip', 'gunzip', 'tar',
+      'jq', 'awk', 'cut', 'paste', 'column', 'base64', 'sha256sum', 'xxd', 'stat', 'du', 'df', 'nl',
+      'tee', 'xargs', 'wget', 'read', 'trap', 'gzip', 'gunzip', 'tar',
       // control flow & declarations
       'return', 'break', 'continue', 'declare', 'local'
     ]);
@@ -3593,7 +4342,14 @@
           input = (target.length > 0 ? target.join(' ') : '') + '\n';
           continue;
         }
-        if (redir.op === '<<' || redir.op === '<<-') { input = redir.heredoc || ''; continue; }
+        if (redir.op === '<<' || redir.op === '<<-') {
+          if (redir.heredocQuoted) {
+            input = redir.heredoc || '';
+          } else {
+            input = await shellExpandVars(redir.heredoc || '', state, io.depth);
+          }
+          continue;
+        }
         const target = (await shellExpandWord(redir.target, state, io.depth));
         const targetPath = target.length > 0 ? target[0] : '';
         if (redir.op === '<') {
@@ -3610,6 +4366,21 @@
       let result = { stdout: '', stderr: '', status: 0 };
 
       if (command.type === 'array_assign') {
+        const isAssoc = !!command.isAssoc;
+        if (isAssoc) {
+          state.assocArrays = state.assocArrays || new Map();
+          if (!state.assocArrays.has(command.name)) state.assocArrays.set(command.name, new Map());
+          const map = state.assocArrays.get(command.name);
+          for (const el of command.elements) {
+            const exp = await shellExpandWord(el, state, io.depth);
+            for (const item of exp) {
+              const m = /^\[([^\]]+)\]=(.*)$/.exec(item);
+              if (m) map.set(m[1], m[2]);
+            }
+          }
+          return { stdout: '', stderr: '', status: 0 };
+        }
+
         state.arrays = state.arrays || new Map();
         const vals = [];
         for (const el of command.elements) {
@@ -3626,7 +4397,30 @@
         return { stdout: '', stderr: '', status: 0 };
       } else if (command.type === 'extended_test') {
         const testArgs = [];
-        for (const t of command.tokens) {
+        for (let ti = 0; ti < command.tokens.length; ti++) {
+          const t = command.tokens[ti];
+          if (t.type === 'word' && t.raw === '=~') {
+            testArgs.push('=~');
+            // Collect all remaining tokens until &&, || or end as regex pattern
+            let regexPat = '';
+            ti++;
+            while (ti < command.tokens.length) {
+              const nextT = command.tokens[ti];
+              if (nextT.type === 'op' && (nextT.value === '&&' || nextT.value === '||')) {
+                ti--;
+                break;
+              }
+              if (nextT.type === 'op') {
+                regexPat += nextT.value;
+              } else if (nextT.type === 'word') {
+                const parts = nextT.parts || [];
+                for (const part of parts) regexPat += part.text;
+              }
+              ti++;
+            }
+            testArgs.push(regexPat);
+            continue;
+          }
           if (t.type === 'op') {
             testArgs.push(t.value);
           } else if (t.type === 'word') {
@@ -3659,6 +4453,22 @@
             if (op === '!=') {
               const re = globToRegExp(right);
               return !re.test(left);
+            }
+            if (op === '=~') {
+              try {
+                const rx = new RegExp(right);
+                const m = rx.exec(left);
+                if (m) {
+                  state.arrays = state.arrays || new Map();
+                  state.arrays.set('BASH_REMATCH', Array.from(m));
+                  return true;
+                } else {
+                  if (state.arrays) state.arrays.delete('BASH_REMATCH');
+                  return false;
+                }
+              } catch (e) {
+                return false;
+              }
             }
             const nl = parseInt(left, 10);
             const nr = parseInt(right, 10);
@@ -3701,7 +4511,7 @@
           returnSignal: null,
           loopSignal: null
         };
-        const bodyRes = await shellRunCompoundList(command.body, { ...io, state: subState });
+        const bodyRes = await shellRunCompoundList(command.body, { ...io, stdin: input, state: subState });
         result = { stdout: bodyRes.stdout, stderr: bodyRes.stderr, status: subState.exit !== null ? subState.exit : bodyRes.status };
       } else if (command.type === 'block') {
         result = await shellRunCompoundList(command.body, io);
@@ -3798,8 +4608,9 @@
         let err = '';
         let status = 0;
         const outerStream = state.__stdinStream;
-        if (!outerStream && input) {
-          const raw = input.endsWith('\n') ? input.slice(0, -1) : input;
+        const streamSrc = (input !== undefined && input !== '') ? input : io.stdin;
+        if (!outerStream && streamSrc) {
+          const raw = streamSrc.endsWith('\n') ? streamSrc.slice(0, -1) : streamSrc;
           state.__stdinStream = raw.split('\n');
           state.__stdinIndex = 0;
         }
@@ -3985,7 +4796,11 @@
       let status = 0;
       for (let i = 0; i < pipeline.length; i++) {
         const isLast = i === pipeline.length - 1;
-        const res = await shellRunCommand(pipeline[i], input, io);
+        // In POSIX pipelines, commands (except possibly the last or all in pure sh) execute in subshells
+        const pipeIo = pipeline.length > 1
+          ? { ...io, state: { ...io.state, env: { ...io.state.env }, positional: io.state.positional ? [...io.state.positional] : [] } }
+          : io;
+        const res = await shellRunCommand(pipeline[i], input, pipeIo);
         status = res.status;
         if (res.stderr) errs.push(res.stderr);
         input = res.stdout;
@@ -4034,6 +4849,17 @@
         if (state.exit !== null || state.returnSignal !== null) break;
       }
       if (state.loopSignal !== null) state.loopSignal = null;
+
+      // Execute EXIT trap if registered and returning from top-level script
+      if (depth === 0 && state.traps && state.traps.has('EXIT')) {
+        const trapCmd = state.traps.get('EXIT');
+        state.traps.delete('EXIT'); // Prevent recursion
+        try {
+          const trapRes = await runShellScript(trapCmd, { depth: depth + 1 });
+          if (trapRes.stdout) out.push(trapRes.stdout);
+          if (trapRes.stderr) errs.push(trapRes.stderr);
+        } catch (e) {}
+      }
 
       const stdout = out.join('');
       const stderr = errs.join('');
