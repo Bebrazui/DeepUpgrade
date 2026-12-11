@@ -835,6 +835,35 @@ pub fn touch_message(role: &str, content: &str, thinking: &str, hidden: bool) ->
     }
 }
 
+/// Готовит перегенерацию ответа модели.
+///
+/// Удаляет из переписки ответ с `target_id` (и всё, что было после него),
+/// а возвращает исходный запрос пользователя — его нужно отправить заново,
+/// чтобы новый ответ занял место старого.
+pub fn prepare_regeneration(
+    messages: &mut Vec<ChatMessage>,
+    target_id: &str,
+) -> Result<(String, Vec<ChatMessage>), String> {
+    let pos = messages
+        .iter()
+        .position(|m| m.id == target_id)
+        .ok_or_else(|| "Сообщение для перегенерации не найдено.".to_string())?;
+    if messages[pos].role != "assistant" {
+        return Err("Перегенерировать можно только ответ модели.".to_string());
+    }
+    let user_text = messages[..pos]
+        .iter()
+        .rev()
+        .find(|m| m.role == "user" && !m.hidden)
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    if user_text.trim().is_empty() {
+        return Err("Не найден исходный запрос для перегенерации.".to_string());
+    }
+    let removed = messages.split_off(pos);
+    Ok((user_text, removed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +895,36 @@ mod tests {
         let turn_20 = compose_outgoing_prompt(&mut chat, &presets, &[], "", "двадцатый", false);
         assert!(turn_20.contains("[Инструкция]"));
         assert!(turn_20.contains("двадцатый"));
+    }
+
+    #[test]
+    fn regeneration_replaces_the_answer_and_keeps_the_request() {
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        messages.push(touch_message("user", "первый вопрос", "", false));
+        messages.push(touch_message("assistant", "первый ответ", "", false));
+        messages.push(touch_message("user", "второй вопрос", "", false));
+        let answer_id = messages[1].id.clone();
+        messages.push(touch_message("assistant", "первый ответ (перегенерация)", "", false));
+
+        let (request, removed) = prepare_regeneration(&mut messages, &answer_id).unwrap();
+        assert_eq!(request, "первый вопрос");
+        // Остались только сообщения до перегенерируемого ответа.
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "первый вопрос");
+        // Удалённое возвращается на место, если отправка не удалась.
+        assert_eq!(removed.len(), 3);
+        assert_eq!(removed[0].id, answer_id);
+    }
+
+    #[test]
+    fn regeneration_requires_an_assistant_message() {
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        messages.push(touch_message("user", "вопрос", "", false));
+        let user_id = messages[0].id.clone();
+        assert!(prepare_regeneration(&mut messages, &user_id).is_err());
+        assert!(prepare_regeneration(&mut messages, "нет-такого").is_err());
+        // Переписка не изменилась.
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]

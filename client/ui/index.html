@@ -49,6 +49,11 @@
           <div id="topbar-chat-title" class="topbar-title truncate" data-tauri-drag-region>Новый чат</div>
         </div>
         <div class="topbar-actions">
+          <button id="btn-pins" class="btn-icon topbar-pin-btn" type="button" hidden
+                  title="Перейти к закреплённому сообщению" aria-label="Закреплённые сообщения">
+            <svg class="ico" viewBox="0 0 16 16"><path d="m9.5 2.5 4 4-1.5 1.5-1-.3-2.5 2.5.4 2-1.2 1.2-2.2-2.2-2.5 2.5-.5-.5 2.5-2.5-2.2-2.2 1.2-1.2 2 .4 2.5-2.5-.3-1z"/></svg>
+            <span id="pins-count" class="topbar-pin-count"></span>
+          </button>
           <div id="stream-usage" class="stream-usage" role="status" aria-live="off" title="Контекстное окно и скорость генерации">
             <svg class="usage-ring" viewBox="0 0 20 20" aria-hidden="true">
               <circle class="usage-ring-track" cx="10" cy="10" r="8"></circle>

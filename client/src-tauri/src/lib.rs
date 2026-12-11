@@ -13,9 +13,10 @@ use browser_session::{BrowserManager, BrowserStatusPayload, SendResult};
 use browsers::InstalledBrowser;
 use chats::{
     compose_outgoing_prompt, create_chat_thread, delete_chat_file, delete_preset_file,
-    delete_skill_file, export_chat_markdown, load_data, save_chat_thread, save_data,
-    save_preset_file, save_skill_file, save_user_memory_file, sync_disk_assets, title_from_prompt,
-    toggle_skill_file, touch_message, AgentSkill, ChatThread, ClientData, PromptPreset,
+    delete_skill_file, export_chat_markdown, load_data, prepare_regeneration, save_chat_thread,
+    save_data, save_preset_file, save_skill_file, save_user_memory_file, sync_disk_assets,
+    title_from_prompt, toggle_skill_file, touch_message, AgentSkill, ChatThread, ClientData,
+    PromptPreset,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1102,6 +1103,10 @@ async fn send_message(
     chat_id: String,
     text: String,
     hidden: Option<bool>,
+    // Id ответа модели, который нужно перегенерировать (заменить).
+    regenerate: Option<String>,
+    // Дополнительная инструкция к запросу (например, влияние оценки ответа).
+    hint: Option<String>,
 ) -> Result<SendTurnResponse, String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
@@ -1109,7 +1114,15 @@ async fn send_message(
     }
     let is_hidden = hidden.unwrap_or(false);
 
-    let (account_id, target_ds_session, outgoing_prompt, thinking, search, is_first_turn) = {
+    let (
+        account_id,
+        target_ds_session,
+        outgoing_prompt,
+        thinking,
+        search,
+        is_first_turn,
+        removed_tail,
+    ) = {
         let mut data = state.data.lock().await;
         sync_disk_assets(&mut data);
         let presets = data.presets.clone();
@@ -1122,12 +1135,50 @@ async fn send_message(
             .ok_or_else(|| "Чат не найден.".to_string())?;
 
         let is_first = data.chats[idx].messages.is_empty();
-        let outgoing = compose_outgoing_prompt(&mut data.chats[idx], &presets, &skills, &user_memory, &trimmed, is_hidden);
+
+        // Перегенерация: убираем прежний ответ и повторяем исходный запрос.
+        let (user_text, removed_tail) = match regenerate.as_deref() {
+            Some(target_id) => {
+                let (request, removed) =
+                    prepare_regeneration(&mut data.chats[idx].messages, target_id)?;
+                (request, removed)
+            }
+            None => (trimmed.clone(), Vec::new()),
+        };
+        let is_regeneration = regenerate.is_some();
+
+        let mut outgoing = if is_regeneration {
+            // Без инструкций стиля: запрос уходит в уже открытую сессию DeepSeek.
+            user_text.clone()
+        } else {
+            compose_outgoing_prompt(
+                &mut data.chats[idx],
+                &presets,
+                &skills,
+                &user_memory,
+                &user_text,
+                is_hidden,
+            )
+        };
+        if is_regeneration {
+            outgoing.push_str(
+                "\n\n[Перегенерация] Дай новый вариант ответа на тот же запрос: другой ход решения, другие формулировки, не повторяй предыдущий ответ.",
+            );
+        }
+        if let Some(h) = hint.as_deref() {
+            if !h.trim().is_empty() {
+                outgoing.push_str("\n\n");
+                outgoing.push_str(h.trim());
+            }
+        }
+
         let chat = &mut data.chats[idx];
         if !is_hidden && chat.messages.is_empty() && chat.title == "Новый чат" {
             chat.title = title_from_prompt(&trimmed);
         }
-        chat.messages.push(touch_message("user", &trimmed, "", is_hidden));
+        if !is_regeneration {
+            chat.messages.push(touch_message("user", &trimmed, "", is_hidden));
+        }
         chat.updated_at = accounts::now_iso();
         let params = (
             chat.account_id.clone(),
@@ -1136,6 +1187,7 @@ async fn send_message(
             chat.thinking_enabled,
             chat.search_enabled,
             is_first,
+            removed_tail,
         );
         save_chat_thread(chat)?;
         params
@@ -1159,10 +1211,13 @@ async fn send_message(
         Err(err) => {
             let mut data = state.data.lock().await;
             if let Some(chat) = data.chats.iter_mut().find(|c| c.id == chat_id) {
-                if chat.messages.last().map(|m| m.role == "user").unwrap_or(false) {
+                if !removed_tail.is_empty() {
+                    // Ответ не удалось получить — возвращаем прежнюю переписку.
+                    chat.messages.extend(removed_tail);
+                } else if chat.messages.last().map(|m| m.role == "user").unwrap_or(false) {
                     chat.messages.pop();
-                    let _ = save_chat_thread(chat);
                 }
+                let _ = save_chat_thread(chat);
             }
             return Err(err);
         }
@@ -1186,6 +1241,8 @@ async fn send_message(
             }
             chat.messages
                 .push(touch_message("assistant", &result.answer, &result.thinking, false));
+        } else if !removed_tail.is_empty() {
+            chat.messages.extend(removed_tail);
         } else if chat.messages.last().map(|m| m.role == "user").unwrap_or(false) {
             chat.messages.pop();
         }

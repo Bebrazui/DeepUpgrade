@@ -67,6 +67,9 @@ const state = {
   // Калибровка контекстного окна и токенизатора (сохраняется между ходами).
   contextCalib: loadJsonStore(CONTEXT_CALIB_KEY, null),
   usageTimer: null,
+  // Перебор закреплённых сообщений при переходе по ним.
+  pinCursor: 0,
+  pinCursorChat: null,
   justCreatedChatId: null,
   settingsTab: 'general',
   themeRotation: 0,
@@ -1026,6 +1029,7 @@ function renderTopbar() {
   }
 
   el('select-idle').value = String(state.data.idleSleepMinutes ?? 5);
+  renderPinsButton();
 }
 
 const FOLDER_ICO_SVG = '<svg class="ico" viewBox="0 0 16 16"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
@@ -1235,17 +1239,145 @@ function togglePin(chatId, msgId) {
   else list.splice(idx, 1);
   state.pins[chatId] = list;
   saveJsonStore(PINS_KEY, state.pins);
+  state.pinCursor = 0;
   renderMessages();
+  renderTopbar();
+}
+
+/**
+ * Кнопка в шапке: показывает, есть ли закреплённые сообщения, и позволяет
+ * быстро к ним перейти.
+ */
+function renderPinsButton() {
+  const btn = el('btn-pins');
+  if (!btn) return;
+  const chat = activeChat();
+  const ids = chat ? (state.pins[chat.id] || []) : [];
+  const counter = el('pins-count');
+  if (!ids.length) {
+    btn.hidden = true;
+    if (counter) counter.textContent = '';
+    return;
+  }
+  btn.hidden = false;
+  if (counter) counter.textContent = String(ids.length);
+  btn.title = ids.length > 1
+    ? `Закреплено сообщений: ${ids.length}. Нажмите, чтобы перейти`
+    : 'Перейти к закреплённому сообщению';
+}
+
+/**
+ * Быстрая плавная прокрутка к элементу внутри контейнера сообщений.
+ * Собственная анимация вместо `scrollIntoView`: она заметно шустрее и
+ * одинаково работает во всех браузерных движках.
+ */
+function fastScrollTo(container, targetTop, duration = 260) {
+  if (!container) return;
+  const start = container.scrollTop;
+  const delta = targetTop - start;
+  if (Math.abs(delta) < 2) return;
+  const startedAt = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - startedAt) / duration);
+    const eased = 1 - Math.pow(1 - t, 3);
+    container.scrollTop = start + delta * eased;
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+/**
+ * Переход к закреплённому сообщению. Если закреплено несколько — перебор
+ * по кругу: каждое нажатие перекидывает к следующему.
+ */
+function jumpToNextPin() {
+  const chat = activeChat();
+  if (!chat) return;
+  const ids = (state.pins[chat.id] || []).filter((id) =>
+    (chat.messages || []).some((m) => m.id === id)
+  );
+  if (!ids.length) return;
+
+  if (state.pinCursorChat !== chat.id) {
+    state.pinCursorChat = chat.id;
+    state.pinCursor = 0;
+  }
+  const cursor = Number(state.pinCursor || 0) % ids.length;
+  const targetId = ids[cursor];
+  state.pinCursor = (cursor + 1) % ids.length;
+
+  const container = el('messages');
+  const node = Array.from(document.querySelectorAll('.msg-row.assistant')).find((row) =>
+    String(row.dataset.msgIds || '').split(',').includes(targetId)
+  );
+  if (!node || !container) return;
+
+  const cRect = container.getBoundingClientRect();
+  const nRect = node.getBoundingClientRect();
+  const target = container.scrollTop + (nRect.top - cRect.top) -
+    Math.max(0, (container.clientHeight - nRect.height) / 2);
+  fastScrollTo(container, target);
+
+  node.classList.remove('is-pin-flash');
+  // Перезапуск анимации подсветки.
+  void node.offsetWidth;
+  node.classList.add('is-pin-flash');
+  setTimeout(() => node.classList.remove('is-pin-flash'), 1500);
 }
 
 function setFeedback(msgId, vote, reason = '') {
   if (!vote) {
     delete state.feedback[msgId];
   } else {
-    state.feedback[msgId] = { vote, reason };
+    state.feedback[msgId] = { vote, reason, applied: false };
   }
   saveJsonStore(FEEDBACK_KEY, state.feedback);
   renderMessages();
+}
+
+/**
+ * Оценка ответа превращается в подсказку для следующего запроса:
+ * «не по теме» → отвечать строго по теме, «слишком длинно» → короче и т.д.
+ */
+const FEEDBACK_REASON_HINTS = {
+  'Неточно': 'пользователь отметил прошлый ответ как неточный — перепроверь факты, расчёты и не выдумывай детали.',
+  'Не по теме': 'пользователь отметил прошлый ответ как не по теме — отвечай строго на заданный вопрос, без отступлений.',
+  'Неполный ответ': 'пользователь отметил прошлый ответ как неполный — раскрой все стороны и дай законченный ответ.',
+  'Слишком длинно': 'пользователь отметил прошлый ответ как слишком длинный — сократи ответ, оставив только суть.'
+};
+
+function feedbackInstruction(vote, reason) {
+  if (vote === 'up') {
+    return '[Оценка прошлого ответа] Пользователь отметил его как хороший — сохрани тот же стиль, полноту и точность.';
+  }
+  const extra = reason && FEEDBACK_REASON_HINTS[reason]
+    ? FEEDBACK_REASON_HINTS[reason]
+    : 'пользователь отметил его как неудовлетворительный — дай более точный, полный и по делу ответ.';
+  return `[Оценка прошлого ответа] ${extra}`;
+}
+
+/**
+ * Подсказка по последней неиспользованной оценке в чате.
+ * Оценка действует ровно на один следующий запрос.
+ */
+function feedbackHintForChat(chat) {
+  if (!chat || !Array.isArray(chat.messages)) return '';
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    const msg = chat.messages[i];
+    if (!msg || msg.role !== 'assistant') continue;
+    const fb = state.feedback[msg.id];
+    if (!fb || fb.applied) continue;
+    return { hint: feedbackInstruction(fb.vote, fb.reason), msgId: msg.id };
+  }
+  return '';
+}
+
+/** Помечает оценку как использованную: она уже повлияла на запрос. */
+function markFeedbackApplied(msgId) {
+  const fb = state.feedback[msgId];
+  if (!fb) return;
+  state.feedback[msgId] = { ...fb, applied: true };
+  saveJsonStore(FEEDBACK_KEY, state.feedback);
 }
 
 const TOOL_ICONS = {
@@ -1537,6 +1669,8 @@ function buildAssistantTurnNode(msgs, chat, options = {}) {
   const primaryMsg = msgs.find((m) => stripToolBlocks(m.content || '', false)) || msgs[msgs.length - 1] || null;
   const primaryId = primaryMsg?.id || 'assistant-turn';
   const isPinned = chat && msgs.some((m) => (state.pins[chat.id] || []).includes(m.id));
+  // Id всех сообщений хода: по ним работает переход к закреплённому.
+  row.dataset.msgIds = msgs.map((m) => m.id).filter(Boolean).join(',');
 
   const roleTag = document.createElement('div');
   roleTag.className = 'msg-role-tag';
@@ -1635,10 +1769,10 @@ function buildAssistantTurnNode(msgs, chat, options = {}) {
         if (prevUser) {
           const retryBtn = document.createElement('button');
           retryBtn.className = 'msg-action-btn msg-action-icon';
-          retryBtn.title = 'Повторить запрос';
-          retryBtn.ariaLabel = 'Повторить запрос';
+          retryBtn.title = 'Перегенерировать ответ';
+          retryBtn.ariaLabel = 'Перегенерировать ответ';
           retryBtn.innerHTML = '<svg class="ico" viewBox="0 0 16 16"><path d="M3 7.5a5 5 0 0 1 8.8-3.2L13 5.5"/><path d="M13 2.5v3h-3"/><path d="M13 8.5a5 5 0 0 1-8.8 3.2L3 10.5"/></svg>';
-          retryBtn.onclick = () => sendPromptText(prevUser.content);
+          retryBtn.onclick = () => regenerateMessage(primaryId);
           actions.appendChild(retryBtn);
         }
       }
@@ -1711,6 +1845,7 @@ function buildMessageNode(msg, msgIndex, chat, streaming = false) {
   if (msg.role === 'user') {
     const row = document.createElement('div');
     row.className = 'msg-row user' + (msg.settled ? ' is-settled' : '');
+    row.dataset.msgIds = msg.id || '';
     const roleTag = document.createElement('div');
     roleTag.className = 'msg-role-tag';
     roleTag.textContent = 'Вы';
@@ -1865,6 +2000,7 @@ function renderMessages() {
 
   container.dataset.renderedChatId = chat.id;
   container.dataset.renderedTurns = String(turns.length);
+  renderPinsButton();
   if (prevNearBottom) {
     container.scrollTop = container.scrollHeight;
   } else {
@@ -2326,7 +2462,36 @@ function pauseMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function sendPromptText(rawText) {
+/**
+ * Находит исходный запрос пользователя для перегенерации ответа `msgId`.
+ */
+function findRegenerationRequest(chat, msgId) {
+  const messages = (chat && chat.messages) || [];
+  const idx = messages.findIndex((m) => m.id === msgId);
+  if (idx === -1) return null;
+  const prevUser = [...messages.slice(0, idx)]
+    .reverse()
+    .find((m) => m.role === 'user' && !m.hidden);
+  if (!prevUser || !prevUser.content.trim()) return null;
+  return prevUser.content;
+}
+
+/**
+ * Перегенерация: повторяет исходный запрос и заменяет прежний ответ модели
+ * новым (а не добавляет в переписку ещё одну пару сообщений).
+ */
+async function regenerateMessage(msgId) {
+  if (state.streamingChatId) return;
+  const chat = activeChat();
+  if (!chat) return;
+  const request = findRegenerationRequest(chat, msgId);
+  if (!request) return;
+  await sendPromptText(request, { regenerateId: msgId });
+}
+
+async function sendPromptText(rawText, opts = {}) {
+  const options = opts || {};
+  const regenerateId = options.regenerateId || '';
   const text = String(rawText || '').trim();
   if (!text || state.streamingChatId) return;
 
@@ -2347,15 +2512,21 @@ async function sendPromptText(rawText) {
   syncPlaceholderVisibility();
   autoResizeInput();
 
-  chat.messages.push({
-    id: 'local-' + Date.now(),
-    role: 'user',
-    content: text,
-    thinking: '',
-    createdAt: new Date().toISOString()
-  });
-  if (chat.title === 'Новый чат') {
-    chat.title = text.length > 44 ? text.slice(0, 44) + '…' : text;
+  // Оценка прошлого ответа влияет ровно на один следующий запрос.
+  const feedback = regenerateId ? null : feedbackHintForChat(chat);
+  const hintText = feedback ? feedback.hint : '';
+
+  if (!regenerateId) {
+    chat.messages.push({
+      id: 'local-' + Date.now(),
+      role: 'user',
+      content: text,
+      thinking: '',
+      createdAt: new Date().toISOString()
+    });
+    if (chat.title === 'Новый чат') {
+      chat.title = text.length > 44 ? text.slice(0, 44) + '…' : text;
+    }
   }
 
   if (asciiRipple) {
@@ -2419,7 +2590,12 @@ async function sendPromptText(rawText) {
         renderAll();
       }
 
-      const resp = await invoke('send_message', { chatId: chat.id, text: outgoingText, hidden: outgoingHidden });
+      const payload = { chatId: chat.id, text: outgoingText, hidden: outgoingHidden };
+      if (step === 0) {
+        if (regenerateId) payload.regenerate = regenerateId;
+        if (hintText) payload.hint = hintText;
+      }
+      const resp = await invoke('send_message', payload);
       if (resp.result?.usage) applyUsage(resp.result.usage);
       const idx = state.data.chats.findIndex((c) => c.id === chat.id);
       if (idx !== -1) {
@@ -2427,8 +2603,32 @@ async function sendPromptText(rawText) {
         chat = resp.chat;
       }
 
+      if (step === 0) {
+        if (feedback?.msgId) markFeedbackApplied(feedback.msgId);
+        // При перегенерации оценка и закрепление переносятся на новый ответ.
+        if (regenerateId && resp.result?.ok) {
+          const newAnswer = [...(resp.chat?.messages || [])]
+            .reverse()
+            .find((m) => m.role === 'assistant');
+          if (newAnswer) {
+            if (state.feedback[regenerateId]) {
+              state.feedback[newAnswer.id] = { ...state.feedback[regenerateId], applied: false };
+              delete state.feedback[regenerateId];
+              saveJsonStore(FEEDBACK_KEY, state.feedback);
+            }
+            const pinned = state.pins[chat.id] || [];
+            const pinIdx = pinned.indexOf(regenerateId);
+            if (pinIdx !== -1) {
+              pinned[pinIdx] = newAnswer.id;
+              state.pins[chat.id] = pinned;
+              saveJsonStore(PINS_KEY, state.pins);
+            }
+          }
+        }
+      }
+
       if (!resp.result.ok) {
-        if (step === 0 && resp.result.error) {
+        if (step === 0 && resp.result.error && !regenerateId) {
           input.value = text;
           syncPlaceholderVisibility();
           autoResizeInput();
@@ -2949,6 +3149,11 @@ function wireEvents() {
       createNewChat();
     }
   });
+
+  el('btn-pins').onclick = (e) => {
+    e.stopPropagation();
+    jumpToNextPin();
+  };
 
   el('btn-chat-menu').onclick = (e) => {
     e.stopPropagation();
