@@ -2379,8 +2379,14 @@ async function sendPromptText(rawText) {
   state.streamShownContent = '';
   state.thinkingAutoClosed = false;
   state.streamStage = 'Подключение…';
+  const previousUsage = state.usage;
   state.usage = null;
-  ensureUsageState();
+  const usageState = ensureUsageState();
+  // В начале хода не гасим кольцо: до новых данных показываем прошлую
+  // заполненность контекста.
+  if (previousUsage && previousUsage.progress > 0) {
+    usageState.progress = previousUsage.progress;
+  }
   renderUsage();
   startUsageTimer();
   renderAll();
@@ -2566,6 +2572,7 @@ async function sendPromptText(rawText) {
     }
     freezeUsage();
     stopUsageTimer();
+    renderUsage();
     state.streamingChatId = null;
     state.streamPhase = 'idle';
     state.agentStopRequested = false;
