@@ -4,18 +4,11 @@ use std::collections::HashMap;
 pub const CHAT_URL: &str = "https://chat.deepseek.com/";
 pub const BINDING: &str = "__duTap";
 
-/// Stealth shim + request/SSE tap injected before page scripts execute.
+/// Request/SSE tap injected before page scripts execute.
 pub fn build_document_start_script(binding: &str) -> String {
     let binding_json = serde_json::to_string(binding).unwrap_or_else(|_| "\"__duTap\"".to_string());
     format!(
         r#"(() => {{
-  try {{
-    Object.defineProperty(Navigator.prototype, 'webdriver', {{
-      get: () => undefined,
-      configurable: true
-    }});
-  }} catch (e) {{}}
-
   const BINDING = {binding_json};
   const send = (kind, data) => {{
     try {{ window[BINDING](JSON.stringify({{ kind, data }})); }} catch (err) {{}}
@@ -118,6 +111,39 @@ pub fn build_document_start_script(binding: &str) -> String {
     )
 }
 
+pub const BROWSER_FINGERPRINT_EXPR: &str = r#"(async () => {
+  const langs = Array.isArray(navigator.languages) && navigator.languages.length
+    ? navigator.languages.join(',')
+    : (navigator.language || 'ru-RU,ru,en-US,en');
+  const out = {
+    ua: navigator.userAgent || '',
+    platform: navigator.platform || '',
+    langs,
+    meta: null
+  };
+  const uad = navigator.userAgentData;
+  if (uad && typeof uad.getHighEntropyValues === 'function') {
+    try {
+      const hi = await uad.getHighEntropyValues([
+        'architecture', 'bitness', 'fullVersionList', 'model', 'platform', 'platformVersion', 'wow64'
+      ]);
+      out.meta = {
+        brands: Array.isArray(uad.brands) ? uad.brands : [],
+        fullVersionList: Array.isArray(hi.fullVersionList) ? hi.fullVersionList : [],
+        fullVersion: hi.uaFullVersion || '',
+        platform: hi.platform || '',
+        platformVersion: hi.platformVersion || '',
+        architecture: hi.architecture || '',
+        model: hi.model || '',
+        mobile: !!uad.mobile,
+        bitness: hi.bitness || '',
+        wow64: !!hi.wow64
+      };
+    } catch (e) {}
+  }
+  return out;
+})()"#;
+
 pub const FIND_INPUT: &str = r#"(() => {
   const visible = (el) => {
     const rect = el.getBoundingClientRect();
@@ -136,12 +162,14 @@ pub const FOCUS_AND_COUNT: &str = r#"(() => {
   const areas = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).filter(visible);
   if (!areas.length) return { found: false };
   const el = areas[areas.length - 1];
+  const r = el.getBoundingClientRect();
   el.focus();
+  const rect = { x: r.left, y: r.top, width: r.width, height: r.height };
   if (el.tagName === 'TEXTAREA') {
     try { el.setSelectionRange(el.value.length, el.value.length); } catch (err) {}
-    return { found: true, length: el.value.length };
+    return { found: true, length: el.value.length, rect };
   }
-  return { found: true, length: (el.textContent || '').length };
+  return { found: true, length: (el.textContent || '').length, rect };
 })()"#;
 
 pub const READ_INPUT: &str = r#"(() => {
@@ -374,14 +402,73 @@ pub fn sync_toggles_expression(thinking: bool, search: bool) -> String {
     )
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ParsedAnswer {
     pub thinking: String,
     pub content: String,
     pub session_id: Option<String>,
     pub done: bool,
+    /// Всего токенов за ход (`accumulated_token_usage`).
+    pub token_usage: u64,
+    /// Входных токенов (prompt + кэш).
+    pub input_tokens: u64,
+    /// Выходных токенов (сгенерированный ответ).
+    pub output_tokens: u64,
+    /// Доля занятого контекстного окна, 0..1 (`footer.progress`).
+    pub context_progress: f64,
     fragment_thinking: HashMap<String, bool>,
     active_thinking: Option<bool>,
+}
+
+/// Разбирает «2,304 tokens» в число.
+fn parse_token_quantity(value: &Value) -> u64 {
+    let Some(text) = value.as_str() else {
+        return 0;
+    };
+    let digits: String = text
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap_or(0)
+}
+
+/// Достаёт расход токенов и заполненность контекста из `usage_breakdown`.
+///
+/// Формат DeepSeek:
+/// ```json
+/// {"p":"usage_breakdown","v":{"sections":[{"items":[{"title":"Input","quantity":"2,304 tokens"},
+///   {"title":"Output","quantity":"44 tokens"}]}],
+///   "footer":{"text":"Context usage as of this turn: 0%","progress":0.0034}}}
+/// ```
+fn apply_usage_breakdown(state: &mut ParsedAnswer, value: &Value) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+
+    if let Some(sections) = obj.get("sections").and_then(|s| s.as_array()) {
+        for section in sections {
+            let Some(items) = section.get("items").and_then(|i| i.as_array()) else {
+                continue;
+            };
+            for item in items {
+                let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
+                let quantity = item.get("quantity").unwrap_or(&Value::Null);
+                match title {
+                    "Input" => state.input_tokens = parse_token_quantity(quantity),
+                    "Output" => state.output_tokens = parse_token_quantity(quantity),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(progress) = obj
+        .get("footer")
+        .and_then(|f| f.get("progress"))
+        .and_then(|p| p.as_f64())
+    {
+        state.context_progress = progress;
+    }
 }
 
 fn fragment_kind(kind: &str) -> Option<bool> {
@@ -465,6 +552,18 @@ fn collect_event(state: &mut ParsedAnswer, event: &Value, inherited_path: &str) 
         return;
     }
 
+    // Расход токенов и заполненность контекстного окна.
+    if path == "accumulated_token_usage" {
+        if let Some(total) = v.as_u64() {
+            state.token_usage = total;
+        }
+        return;
+    }
+    if path == "usage_breakdown" {
+        apply_usage_breakdown(state, v);
+        return;
+    }
+
     // Full response snapshot: fragments carry their own THINK/RESPONSE type.
     if let Some(resp) = v.get("response") {
         if state.session_id.is_none() {
@@ -478,6 +577,9 @@ fn collect_event(state: &mut ParsedAnswer, event: &Value, inherited_path: &str) 
             for (idx, fragment) in fragments.iter().enumerate() {
                 apply_fragment(state, idx, fragment);
             }
+        }
+        if let Some(total) = resp.get("accumulated_token_usage").and_then(|v| v.as_u64()) {
+            state.token_usage = total;
         }
         return;
     }
@@ -608,5 +710,22 @@ mod tests {
                 "пароль проверяется без учёта поля ввода"
             );
         }
+    }
+
+    #[test]
+    fn parses_token_usage_and_context_progress() {
+        // Реальные события DeepSeek: снимок ответа и итоговый usage_breakdown.
+        let sse = concat!(
+            "data: {\"v\":{\"response\":{\"accumulated_token_usage\":2405,\"fragments\":[{\"type\":\"RESPONSE\",\"content\":\"Hi\"}]}}}\n",
+            "data: {\"p\":\"response/content\",\"o\":\"APPEND\",\"v\":\" there\"}\n",
+            "data: {\"p\":\"accumulated_token_usage\",\"v\":3466}\n",
+            "data: {\"p\":\"usage_breakdown\",\"v\":{\"sections\":[{\"items\":[{\"title\":\"Input\",\"quantity\":\"2,304 tokens\"},{\"title\":\"Output\",\"quantity\":\"44 tokens\"}]}],\"footer\":{\"text\":\"Context usage as of this turn: 34%\",\"progress\":0.3412}}}\n"
+        );
+        let parsed = extract_answer(sse);
+        assert_eq!(parsed.content, "Hi there");
+        assert_eq!(parsed.token_usage, 3466);
+        assert_eq!(parsed.input_tokens, 2304);
+        assert_eq!(parsed.output_tokens, 44);
+        assert!((parsed.context_progress - 0.3412).abs() < 1e-9);
     }
 }

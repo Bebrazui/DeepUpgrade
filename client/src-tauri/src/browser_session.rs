@@ -34,6 +34,19 @@ pub struct BrowserStatusPayload {
 const SESSION_EXPIRED_MSG: &str = "Сессия аккаунта истекла: DeepSeek открыл страницу входа вместо чата. \
 Войдите заново — нажмите «Открыть окно» и пройдите вход, либо нажмите «Войти» в карточке аккаунта.";
 
+/// Счётчики хода: расход токенов, заполненность контекста и время генерации.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageInfo {
+    pub token_usage: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Доля занятого контекстного окна, 0..1.
+    pub context_progress: f64,
+    /// Длительность генерации в миллисекундах.
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamEventPayload {
@@ -42,6 +55,8 @@ pub struct StreamEventPayload {
     pub delta: String,
     pub stage: String,
     pub deepseek_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageInfo>,
 }
 
 /// Writes a compact send diagnostic next to the account data so failures such as
@@ -75,6 +90,9 @@ pub struct SendResult {
     pub suspended: bool,
     pub send_failed: bool,
     pub error: Option<String>,
+    /// Счётчики хода: токены, контекст, скорость генерации.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageInfo>,
 }
 
 pub struct BrowserSession {
@@ -106,11 +124,20 @@ async fn minimize_browser_window(cdp: &Arc<CdpClient>) -> Result<(), String> {
     .await?;
     Ok(())
 }
-async fn eval_on(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Result<Value, String> {
+async fn eval_with_options(
+    cdp: &Arc<CdpClient>,
+    session_id: &str,
+    expression: &str,
+    await_promise: bool,
+) -> Result<Value, String> {
     let res = cdp
         .send(
             "Runtime.evaluate",
-            json!({ "expression": expression, "returnByValue": true }),
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": await_promise
+            }),
             Some(session_id),
         )
         .await?;
@@ -119,6 +146,25 @@ async fn eval_on(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Re
         .and_then(|r| r.get("value"))
         .cloned()
         .unwrap_or(Value::Null))
+}
+
+async fn eval_on(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Result<Value, String> {
+    eval_with_options(cdp, session_id, expression, false).await
+}
+
+async fn eval_on_async(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Result<Value, String> {
+    eval_with_options(cdp, session_id, expression, true).await
+}
+
+fn jitter_u64(salt: u64, span: u64) -> u64 {
+    if span <= 1 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos.wrapping_add(salt.wrapping_mul(2654435761)) % span
 }
 
 async fn press_enter_on(cdp: &Arc<CdpClient>, session_id: &str) -> Result<(), String> {
@@ -372,7 +418,7 @@ impl BrowserManager {
             format!("--user-data-dir={}", profile_dir.to_string_lossy()),
             "--profile-directory=Default".to_string(),
             "--disable-blink-features=AutomationControlled".to_string(),
-            "--window-size=1280,800".to_string(),
+            "--window-size=1440,900".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
             "--disable-search-engine-choice-screen".to_string(),
@@ -574,6 +620,7 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
                     delta: String::new(),
                     stage: stage.to_string(),
                     deepseek_session_id: None,
+                    usage: None,
                 },
             );
         };
@@ -836,68 +883,163 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
     }
 }
 
-async fn apply_stealth_ua(cdp: &Arc<CdpClient>, session_id: &str, browser_name: &str) {
-    if let Ok(ver) = cdp.send("Browser.getVersion", json!({}), None).await {
-        if let Some(ua) = ver.get("userAgent").and_then(|v| v.as_str()) {
-            let clean_ua = ua.replace("HeadlessChrome/", "Chrome/");
-            let full_ver = ver
-                .get("product")
-                .and_then(|v| v.as_str())
-                .and_then(|p| p.split('/').nth(1))
-                .unwrap_or("131.0.0.0");
-            let major = full_ver.split('.').next().unwrap_or("131");
-            let brand_name = if browser_name.eq_ignore_ascii_case("edge") {
-                "Microsoft Edge"
-            } else {
-                "Google Chrome"
-            };
+fn browser_brand_display(browser_name: &str) -> &'static str {
+    let low = browser_name.trim().to_ascii_lowercase();
+    if low.contains("edge") {
+        "Microsoft Edge"
+    } else if low.contains("brave") {
+        "Brave"
+    } else if low.contains("vivaldi") {
+        "Vivaldi"
+    } else if low.contains("chromium") {
+        "Chromium"
+    } else {
+        "Google Chrome"
+    }
+}
 
-            let (nav_platform, meta_platform, platform_ver) = if cfg!(target_os = "windows") {
-                ("Win32", "Windows", "15.0.0")
-            } else if cfg!(target_os = "macos") {
-                ("MacIntel", "macOS", "14.0.0")
-            } else {
-                ("Linux x86_64", "Linux", "6.0.0")
-            };
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm"
-            } else {
-                "x86"
-            };
+fn clean_brand_list(list: &Value, brand_name: &str) -> Option<Value> {
+    let arr = list.as_array()?;
+    let mapped: Vec<Value> = arr
+        .iter()
+        .filter_map(|item| {
+            let mut obj = item.as_object()?.clone();
+            if let Some(b) = obj.get("brand").and_then(Value::as_str) {
+                if b.contains("HeadlessChrome") {
+                    obj.insert("brand".to_string(), Value::String(brand_name.to_string()));
+                }
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(Value::Array(mapped))
+    }
+}
 
-            let _ = cdp
-                .send(
-                    "Emulation.setUserAgentOverride",
-                    json!({
-                        "userAgent": clean_ua,
-                        "acceptLanguage": "ru-RU,ru,en-US,en",
-                        "platform": nav_platform,
-                        "userAgentMetadata": {
-                            "brands": [
-                                { "brand": "Chromium", "version": major },
-                                { "brand": brand_name, "version": major },
-                                { "brand": "Not;A=Brand", "version": "99" }
-                            ],
-                            "fullVersionList": [
-                                { "brand": "Chromium", "version": full_ver },
-                                { "brand": brand_name, "version": full_ver },
-                                { "brand": "Not;A=Brand", "version": "99.0.0.0" }
-                            ],
-                            "fullVersion": full_ver,
-                            "platform": meta_platform,
-                            "platformVersion": platform_ver,
-                            "architecture": arch,
-                            "model": "",
-                            "mobile": false,
-                            "bitness": "64",
-                            "wow64": false
-                        }
-                    }),
-                    Some(session_id),
-                )
-                .await;
+async fn apply_stealth_ua(cdp: &Arc<CdpClient>, session_id: &str, target_id: &str, browser_name: &str) {
+    let brand_name = browser_brand_display(browser_name);
+    let fp = eval_on_async(cdp, session_id, page_scripts::BROWSER_FINGERPRINT_EXPR)
+        .await
+        .unwrap_or(Value::Null);
+
+    let raw_ua = fp
+        .get("ua")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| None);
+
+    let clean_ua = match raw_ua {
+        Some(u) => u.replace("HeadlessChrome/", "Chrome/"),
+        None => {
+            let Ok(ver) = cdp.send("Browser.getVersion", json!({}), None).await else {
+                return;
+            };
+            let Some(ua) = ver.get("userAgent").and_then(Value::as_str) else {
+                return;
+            };
+            ua.replace("HeadlessChrome/", "Chrome/")
+        }
+    };
+
+    let accept_lang = fp
+        .get("langs")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ru-RU,ru,en-US,en");
+
+    let mut params = json!({
+        "userAgent": clean_ua,
+        "acceptLanguage": accept_lang,
+    });
+    if let Some(platform) = fp.get("platform").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        params["platform"] = Value::String(platform.to_string());
+    }
+
+    if let Some(meta) = fp.get("meta").and_then(Value::as_object) {
+        let mut ua_meta = serde_json::Map::new();
+        if let Some(brands) = meta.get("brands").and_then(|v| clean_brand_list(v, brand_name)) {
+            ua_meta.insert("brands".to_string(), brands);
+        }
+        if let Some(full_list) = meta.get("fullVersionList").and_then(|v| clean_brand_list(v, brand_name)) {
+            ua_meta.insert("fullVersionList".to_string(), full_list);
+        }
+        for key in ["fullVersion", "platform", "platformVersion", "architecture", "model", "bitness"] {
+            if let Some(v) = meta.get(key).and_then(Value::as_str) {
+                ua_meta.insert(key.to_string(), Value::String(v.to_string()));
+            }
+        }
+        for key in ["mobile", "wow64"] {
+            if let Some(v) = meta.get(key).and_then(Value::as_bool) {
+                ua_meta.insert(key.to_string(), Value::Bool(v));
+            }
+        }
+        if !ua_meta.is_empty() {
+            params["userAgentMetadata"] = Value::Object(ua_meta);
         }
     }
+
+    let _ = cdp
+        .send("Emulation.setUserAgentOverride", params.clone(), Some(session_id))
+        .await;
+    let _ = cdp
+        .send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(session_id))
+        .await;
+
+    // Прокидываем подмену UA и в Web Workers / Service Workers, чтобы в воркерах
+    // (включая PoW и антифрод) не светился `HeadlessChrome/`.
+    let cdp_bg = Arc::clone(cdp);
+    let page_sid = session_id.to_string();
+    let tab_tid = target_id.to_string();
+    let worker_params = params;
+    tauri::async_runtime::spawn(async move {
+        let mut rx = cdp_bg.subscribe();
+        let _ = cdp_bg
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true,
+                    "filter": [
+                        { "type": "worker", "exclude": false },
+                        { "type": "shared_worker", "exclude": false },
+                        { "type": "service_worker", "exclude": false }
+                    ]
+                }),
+                Some(&page_sid),
+            )
+            .await;
+        loop {
+            let ev = match rx.recv().await {
+                Ok(v) => v,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if ev.method == "Target.detachedFromTarget"
+                && ev.params.get("sessionId").and_then(Value::as_str) == Some(page_sid.as_str())
+            {
+                break;
+            }
+            if ev.method == "Target.targetDestroyed"
+                && ev.params.get("targetId").and_then(Value::as_str) == Some(tab_tid.as_str())
+            {
+                break;
+            }
+            if ev.method == "Target.attachedToTarget"
+                && ev.session_id.as_deref() == Some(page_sid.as_str())
+            {
+                if let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) {
+                    let _ = cdp_bg
+                        .send("Emulation.setUserAgentOverride", worker_params.clone(), Some(child_sid))
+                        .await;
+                }
+            }
+        }
+    });
 }
 
 async fn setup_tab(
@@ -982,7 +1124,7 @@ async fn prepare_tab_target(
     cdp.send("Runtime.enable", json!({}), Some(&session_id)).await?;
     cdp.send("Network.enable", json!({}), Some(&session_id)).await?;
     if headless {
-        apply_stealth_ua(cdp, &session_id, browser_name).await;
+        apply_stealth_ua(cdp, &session_id, &target_id, browser_name).await;
     }
     cdp.send(
         "Runtime.addBinding",
@@ -1127,10 +1269,61 @@ fn emit_parsed_deltas(
                     delta,
                     stage: String::new(),
                     deepseek_session_id: captured_session_id.clone(),
+                    usage: None,
                 },
             );
         }
     }
+}
+
+/// Шлёт счётчики хода, когда они изменились: расход токенов,
+/// заполненность контекстного окна и длительность генерации.
+fn emit_usage_if_changed(
+    app: &AppHandle,
+    chat_id: &str,
+    parsed: &page_scripts::ParsedAnswer,
+    emitted: &mut Option<(u64, u64, u64)>,
+    generation_started_at: Option<Instant>,
+) {
+    if parsed.token_usage == 0 && parsed.output_tokens == 0 && parsed.context_progress <= 0.0 {
+        return;
+    }
+
+    // Длительность генерации считаем от первого пришедшего ответа модели.
+    let elapsed_ms = generation_started_at
+        .map(|started| started.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+
+    // Повторно шлём только при изменении самих счётчиков: иначе «скорость»
+    // пересчитывалась бы уже после конца генерации и показывала бы заниженное
+    // значение.
+    let snapshot = (
+        parsed.token_usage,
+        parsed.input_tokens,
+        parsed.output_tokens,
+    );
+    if *emitted == Some(snapshot) {
+        return;
+    }
+    *emitted = Some(snapshot);
+
+    let _ = app.emit(
+        "chat:stream",
+        StreamEventPayload {
+            chat_id: chat_id.to_string(),
+            kind: "usage".to_string(),
+            delta: String::new(),
+            stage: String::new(),
+            deepseek_session_id: None,
+            usage: Some(UsageInfo {
+                token_usage: parsed.token_usage,
+                input_tokens: parsed.input_tokens,
+                output_tokens: parsed.output_tokens,
+                context_progress: parsed.context_progress,
+                elapsed_ms,
+            }),
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1154,6 +1347,7 @@ async fn send_on_session(
                 delta: String::new(),
                 stage: stage.to_string(),
                 deepseek_session_id: None,
+                usage: None,
             },
         );
     };
@@ -1237,18 +1431,58 @@ async fn send_on_session(
         return Err("Не удалось сфокусировать поле ввода на странице.".to_string());
     }
 
-    cdp.send(
-        "Input.insertText",
-        json!({ "text": prompt_text }),
-        Some(session_id),
-    )
-    .await?;
+    if let Some(rect) = focus.get("rect").and_then(Value::as_object) {
+        let rx = rect.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let ry = rect.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let rw = rect.get("width").and_then(Value::as_f64).unwrap_or(120.0);
+        let rh = rect.get("height").and_then(Value::as_f64).unwrap_or(32.0);
+        let px = rx + (rw * 0.25).min(140.0) + (jitter_u64(1, 24) as f64);
+        let py = ry + rh * 0.5 + ((jitter_u64(2, 9) as f64) - 4.0);
+        let _ = cdp
+            .send(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": px, "y": py, "button": "none", "buttons": 0 }),
+                Some(session_id),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(25 + jitter_u64(3, 35))).await;
+        for (ev, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+            let _ = cdp
+                .send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": ev, "x": px, "y": py, "button": "left", "buttons": buttons, "clickCount": 1 }),
+                    Some(session_id),
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(45 + jitter_u64(4, 55))).await;
+    }
+
+    let char_count = prompt_text.chars().count();
+    if !prompt_text.contains('\n') && char_count <= 120 {
+        let chars: Vec<char> = prompt_text.chars().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            let step = (2 + jitter_u64(idx as u64 + 5, 4) as usize).min(chars.len() - idx);
+            let piece: String = chars[idx..idx + step].iter().collect();
+            cdp.send("Input.insertText", json!({ "text": piece }), Some(session_id))
+                .await?;
+            idx += step;
+            if idx < chars.len() {
+                tokio::time::sleep(Duration::from_millis(14 + jitter_u64(idx as u64, 24))).await;
+            }
+        }
+    } else {
+        cdp.send("Input.insertText", json!({ "text": prompt_text }), Some(session_id))
+            .await?;
+    }
 
     let typed = eval_on(cdp, session_id, READ_INPUT).await.unwrap_or(Value::Null);
     if typed.get("length").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
         let _ = eval_on(cdp, session_id, &page_scripts::set_text_expression(prompt_text)).await;
     }
 
+    tokio::time::sleep(Duration::from_millis(75 + jitter_u64(9, 95))).await;
     let mut events_rx = cdp.subscribe();
     press_enter_on(cdp, session_id).await?;
     emit_stage("Отправка…");
@@ -1258,6 +1492,10 @@ async fn send_on_session(
     let mut parsed = page_scripts::ParsedAnswer::default();
     let mut emitted_thinking = 0usize;
     let mut emitted_content = 0usize;
+    // Счётчики хода: последние отправленные значения и момент начала генерации.
+    let mut emitted_usage: Option<(u64, u64, u64)> = None;
+    let mut generation_started_at: Option<Instant> = None;
+    let mut generation_ended_at: Option<Instant> = None;
     let mut tapped = false;
     let mut completion_request_seen = false;
     let mut finished = false;
@@ -1330,6 +1568,7 @@ async fn send_on_session(
                                             delta: String::new(),
                                             stage: String::new(),
                                             deepseek_session_id: captured_session_id.clone(),
+                                            usage: None,
                                         },
                                     );
                                 }
@@ -1355,6 +1594,10 @@ async fn send_on_session(
                                         captured_session_id = Some(sid.clone());
                                     }
                                 }
+                                // Отсчёт скорости генерации — от первого ответа модели.
+                                if generation_started_at.is_none() && !parsed.content.is_empty() {
+                                    generation_started_at = Some(Instant::now());
+                                }
                                 emit_parsed_deltas(
                                     app,
                                     chat_id,
@@ -1363,13 +1606,22 @@ async fn send_on_session(
                                     &mut emitted_content,
                                     &captured_session_id,
                                 );
+                                emit_usage_if_changed(
+                                    app,
+                                    chat_id,
+                                    &parsed,
+                                    &mut emitted_usage,
+                                    generation_started_at,
+                                );
                                 if parsed.done {
                                     finished = true;
+                                    generation_ended_at = Some(Instant::now());
                                 }
                             }
                         }
                         "stream-end" => {
                             finished = true;
+                            generation_ended_at = Some(Instant::now());
                         }
                         _ => {}
                     }
@@ -1505,12 +1757,28 @@ async fn send_on_session(
         suspended,
         send_failed,
         error,
+        usage: Some(UsageInfo {
+            token_usage: parsed.token_usage,
+            input_tokens: parsed.input_tokens,
+            output_tokens: parsed.output_tokens,
+            context_progress: parsed.context_progress,
+            elapsed_ms: match (generation_started_at, generation_ended_at) {
+                // Точное время генерации: от первого ответа модели до конца
+                // потока (без учёта пост-обработки страницы).
+                (Some(started), Some(ended)) => {
+                    ended.saturating_duration_since(started).as_millis() as u64
+                }
+                (Some(started), None) => started.elapsed().as_millis() as u64,
+                _ => 0,
+            },
+        }),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::login_completed;
+    use super::{browser_brand_display, clean_brand_list, login_completed};
+    use serde_json::json;
 
     #[test]
     fn sign_in_page_is_not_a_successful_login() {
@@ -1525,5 +1793,22 @@ mod tests {
         assert!(login_completed(false, true));
         // Чат без поля ввода (например, модальное окно) — ещё не вход.
         assert!(!login_completed(false, false));
+    }
+
+    #[test]
+    fn cleans_headless_brand_keeping_grease_and_browser() {
+        assert_eq!(browser_brand_display("brave"), "Brave");
+        assert_eq!(browser_brand_display("edge"), "Microsoft Edge");
+        let raw = json!([
+            { "brand": "HeadlessChrome", "version": "131" },
+            { "brand": "Chromium", "version": "131" },
+            { "brand": "Not_A Brand", "version": "24" }
+        ]);
+        let cleaned = clean_brand_list(&raw, "Brave").unwrap();
+        let arr = cleaned.as_array().unwrap();
+        assert_eq!(arr[0]["brand"], "Brave");
+        assert_eq!(arr[1]["brand"], "Chromium");
+        assert_eq!(arr[2]["brand"], "Not_A Brand");
+        assert_eq!(arr[2]["version"], "24");
     }
 }

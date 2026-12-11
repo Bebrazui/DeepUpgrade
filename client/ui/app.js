@@ -7,6 +7,7 @@ const THEME_KEY = 'deepupgrade.theme';
 const PINS_KEY = 'deepupgrade.pins';
 const FEEDBACK_KEY = 'deepupgrade.feedback';
 const WORKSPACES_KEY = 'deepupgrade.workspaces';
+const CONTEXT_CALIB_KEY = 'deepupgrade.contextCalib';
 
 const STARTER_PROMPTS = [
   { label: 'Разобрать и улучшить код', prompt: 'Разбери этот код, найди узкие места и предложи чистый рефакторинг:\n\n' },
@@ -61,6 +62,11 @@ const state = {
   pendingApproval: null,
   pendingQuestion: null,
   expiredAccounts: new Set(),
+  // Счётчики последнего хода: контекст, токены, скорость генерации.
+  usage: null,
+  // Калибровка контекстного окна и токенизатора (сохраняется между ходами).
+  contextCalib: loadJsonStore(CONTEXT_CALIB_KEY, null),
+  usageTimer: null,
   justCreatedChatId: null,
   settingsTab: 'general',
   themeRotation: 0,
@@ -572,7 +578,6 @@ const ALLOWED_AGENT_TOOLS = new Set([
   'edit', 'edit_file',
   'shell', 'bash', 'sh', 'powershell', 'cmd', 'exec', 'terminal',
   'memory', 'remember', 'recall',
-  'install_skill', 'add_skill',
   'question', 'ask',
   'subagent', 'spawn_subagent', 'delegate'
 ]);
@@ -1273,7 +1278,6 @@ function describeToolCall(name, args) {
   if (t === 'write' || t === 'write_file' || t === 'create_file') return a.path ? `Запись ${a.path}` : 'Запись файла';
   if (t === 'edit' || t === 'edit_file') return a.path ? `Правка ${a.path}` : 'Правка файла';
   if (t === 'memory' || t === 'remember' || t === 'recall') return a.fact ? `Память: ${a.fact}` : 'Чтение памяти';
-  if (t === 'install_skill' || t === 'add_skill') return a.name ? `Скилл: ${a.name}` : 'Установка скилла';
   if (t === 'question' || t === 'ask') return a.question || 'Вопрос пользователю';
   if (t === 'subagent' || t === 'spawn_subagent' || t === 'delegate') {
     if (Array.isArray(a.tasks) && a.tasks.length) return `Субагенты (${a.tasks.length})`;
@@ -1989,15 +1993,214 @@ function ensureStreamAnimation() {
   requestAnimationFrame(stepStreamAnimation);
 }
 
-function renderComposer() {
-  const busy = !!state.streamingChatId;
+/**
+ * Счётчики хода: заполненность контекстного окна (кольцо в шапке) и скорость
+ * генерации.
+ *
+ * Точные данные приходят от Rust в конце хода (`output_tokens` + `elapsed_ms`
+ * и `context_progress` из `usage_breakdown`). Пока ход идёт, скорость и
+ * заполненность кольца оцениваются на лету: по числу пришедших символов
+ * ответа и по калибровке, выученной на предыдущих ходах.
+ */
+const USAGE_RING_CIRCUMFERENCE = 2 * Math.PI * 8; // радиус кольца r = 8
+const USAGE_DEFAULT_CHARS_PER_TOKEN = 3;
+
+function usageCalib() {
+  const calib = state.contextCalib;
+  if (!calib || !(calib.window > 0)) return null;
+  return calib;
+}
+
+function charsPerToken() {
+  const calib = state.contextCalib;
+  const value = calib && calib.charsPerToken > 0 ? calib.charsPerToken : 0;
+  return value > 0 ? value : USAGE_DEFAULT_CHARS_PER_TOKEN;
+}
+
+function formatUsagePercent(progress) {
+  const pct = Math.max(0, Math.min(100, progress * 100));
+  const text = pct < 10 && pct > 0 ? pct.toFixed(1) : Math.round(pct);
+  return `${text}%`;
+}
+
+function ensureUsageState() {
+  if (!state.usage) {
+    state.usage = {
+      progress: 0,
+      progressExact: false,
+      tokenUsage: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      elapsedMs: 0,
+      liveTokens: 0,
+      liveSpeed: 0,
+      speed: 0,
+      speedExact: false,
+      startedAt: 0,
+      frozenElapsedMs: 0
+    };
+  }
+  return state.usage;
+}
+
+/**
+ * Применяет очередную порцию счётчиков от Rust.
+ */
+function applyUsage(usage) {
+  if (!usage) return;
+  const u = ensureUsageState();
+  const tokenUsage = Number(usage.tokenUsage) || 0;
+  const inputTokens = Number(usage.inputTokens) || 0;
+  const outputTokens = Number(usage.outputTokens) || 0;
+  const elapsedMs = Number(usage.elapsedMs) || 0;
+
+  u.tokenUsage = tokenUsage;
+  u.inputTokens = inputTokens;
+  u.outputTokens = outputTokens;
+  u.elapsedMs = elapsedMs;
+
+  // Точная заполненность контекста приходит только в конце хода.
+  const progress = Number(usage.contextProgress) || 0;
+  if (progress > 0) {
+    u.progress = Math.min(1, progress);
+    u.progressExact = true;
+
+    // Калибруем размер окна: DeepSeek отдаёт долю занятого контекста,
+    // поэтому окно восстанавливается из расхода токенов этой же части.
+    const used = Math.max(tokenUsage, inputTokens + outputTokens);
+    if (used > 0) {
+      const calib = state.contextCalib || {};
+      state.contextCalib = {
+        window: used / progress,
+        base: Math.max(0, used - outputTokens),
+        charsPerToken: calib.charsPerToken || charsPerToken()
+      };
+      saveJsonStore(CONTEXT_CALIB_KEY, state.contextCalib);
+    }
+  }
+
+  // Точная скорость: выходные токены делим на реальное время генерации.
+  if (outputTokens > 0 && elapsedMs > 0) {
+    u.speed = (outputTokens * 1000) / elapsedMs;
+    u.speedExact = true;
+
+    // Уточняем токенизатор: сколько символов приходится на один токен.
+    const chars = state.streamTargetContent.length + state.streamTargetThinking.length;
+    if (chars > 0) {
+      const ratio = chars / outputTokens;
+      if (ratio > 1.2 && ratio < 8) {
+        const calib = state.contextCalib || {};
+        state.contextCalib = { ...calib, charsPerToken: ratio };
+        saveJsonStore(CONTEXT_CALIB_KEY, state.contextCalib);
+      }
+    }
+  }
+
+  renderUsage();
+}
+
+/**
+ * Отмечает момент появления первого содержимого — с этого момента считается
+ * скорость генерации.
+ */
+function markUsageStarted() {
+  const u = state.usage;
+  if (!u || u.startedAt) return;
+  u.startedAt = performance.now();
+}
+
+/**
+ * Живая оценка счётчиков во время генерации: обновляется по таймеру, чтобы
+ * скорость считалась максимально часто, а кольцо — заполнялось на лету.
+ */
+function updateLiveUsage() {
+  const u = state.usage;
+  if (!u || !state.streamingChatId) return;
+
+  const chars = state.streamTargetContent.length + state.streamTargetThinking.length;
+  u.liveTokens = chars / charsPerToken();
+
+  const elapsed = u.frozenElapsedMs || (u.startedAt ? performance.now() - u.startedAt : 0);
+  if (elapsed > 0) {
+    u.liveSpeed = (u.liveTokens * 1000) / elapsed;
+  }
+
+  // Кольцо: до конца хода точной доли нет, оцениваем по калибровке.
+  const calib = usageCalib();
+  if (calib && !u.progressExact) {
+    u.progress = Math.min(1, (calib.base + u.liveTokens) / calib.window);
+  }
+}
+
+function startUsageTimer() {
+  stopUsageTimer();
+  state.usageTimer = setInterval(() => {
+    updateLiveUsage();
+    renderUsage();
+  }, 120);
+}
+
+function stopUsageTimer() {
+  if (state.usageTimer) {
+    clearInterval(state.usageTimer);
+    state.usageTimer = null;
+  }
+}
+
+/**
+ * Фиксирует момент окончания генерации: живая скорость перестаёт «убегать»
+ * после завершения хода, пока точное значение ещё не пришло от Rust.
+ */
+function freezeUsage() {
+  const u = state.usage;
+  if (!u) return;
+  if (!u.frozenElapsedMs && u.startedAt) {
+    u.frozenElapsedMs = performance.now() - u.startedAt;
+  }
+  updateLiveUsage();
+}
+
+function renderUsage() {
+  const node = el('stream-usage');
+  if (!node) return;
+  const usage = state.usage;
+  const ring = node.querySelector('.usage-ring-fill');
+  const ctxLabel = node.querySelector('.usage-context');
+  const speedLabel = node.querySelector('.usage-speed');
+
+  if (!usage) {
+    if (ring) ring.style.strokeDashoffset = String(USAGE_RING_CIRCUMFERENCE);
+    if (ctxLabel) ctxLabel.textContent = '—';
+    if (speedLabel) speedLabel.textContent = '—';
+    node.classList.remove('is-warn');
+    node.title = 'Контекстное окно и скорость генерации';
+    return;
+  }
+
+  const progress = Math.max(0, Math.min(1, Number(usage.progress) || 0));
+  if (ring) ring.style.strokeDashoffset = String(USAGE_RING_CIRCUMFERENCE * (1 - progress));
+
+  const percentText = progress > 0 ? formatUsagePercent(progress) : '—';
+  if (ctxLabel) ctxLabel.textContent = percentText;
+
+  const speed = usage.speedExact ? usage.speed : (usage.liveSpeed || 0);
+  const speedText = speed > 0 ? `${Math.round(speed)} ток/с` : '—';
+  if (speedLabel) speedLabel.textContent = speedText;
+
+  node.classList.toggle('is-warn', progress >= 0.8);
+  node.title = usage.progressExact
+    ? `Контекст: ${percentText} · Скорость: ${speedText}`
+    : `Контекст: ${percentText} (оценка) · Скорость: ${speedText}`;
+}
+
+function renderComposer() {  const busy = !!state.streamingChatId;
   const btn = el('btn-send');
   el('stream-stage').textContent = busy ? state.streamStage : '';
   btn.title = busy ? 'Остановить' : 'Отправить (Enter)';
   btn.ariaLabel = busy ? 'Остановить генерацию' : 'Отправить сообщение';
   btn.innerHTML = busy
     ? '<svg class="ico" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1"/></svg>'
-    : '<svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="12.5" x2="8" y2="3.5"/><path d="M4.5 7 8 3.5 11.5 7"/></svg>';
+    : '<svg class="ico" viewBox="0 0 16 16"><g class="arrow-grp"><line x1="8" y1="12.5" x2="8" y2="3.5"/><path d="M4.5 7 8 3.5 11.5 7"/></g></svg>';
   renderComposerChips();
 }
 
@@ -2092,7 +2295,6 @@ function describeToolStage(name) {
   if (t === 'write' || t === 'write_file' || t === 'create_file') return 'Запись файла…';
   if (t === 'edit' || t === 'edit_file') return 'Правка файла…';
   if (t === 'memory' || t === 'remember' || t === 'recall') return 'Память о вас…';
-  if (t === 'install_skill' || t === 'add_skill') return 'Установка скилла…';
   if (t === 'question' || t === 'ask') return 'Ожидание ответа…';
   if (t === 'subagent' || t === 'spawn_subagent' || t === 'delegate') return 'Работа субагента…';
   if (t === 'shell' || t === 'bash' || t === 'sh' || t === 'powershell' || t === 'cmd' || t === 'exec' || t === 'terminal') {
@@ -2177,6 +2379,10 @@ async function sendPromptText(rawText) {
   state.streamShownContent = '';
   state.thinkingAutoClosed = false;
   state.streamStage = 'Подключение…';
+  state.usage = null;
+  ensureUsageState();
+  renderUsage();
+  startUsageTimer();
   renderAll();
 
   const MAX_AGENT_STEPS = 16;
@@ -2196,11 +2402,19 @@ async function sendPromptText(rawText) {
         state.streamShownContent = '';
         state.thinkingAutoClosed = false;
         state.streamStage = 'Анализ результата…';
+        // Новый шаг агента — новый отсчёт скорости.
+        if (state.usage) {
+          state.usage.startedAt = 0;
+          state.usage.frozenElapsedMs = 0;
+          state.usage.liveTokens = 0;
+          state.usage.liveSpeed = 0;
+        }
         streamLoopRunning = false;
         renderAll();
       }
 
       const resp = await invoke('send_message', { chatId: chat.id, text: outgoingText, hidden: outgoingHidden });
+      if (resp.result?.usage) applyUsage(resp.result.usage);
       const idx = state.data.chats.findIndex((c) => c.id === chat.id);
       if (idx !== -1) {
         state.data.chats[idx] = resp.chat;
@@ -2310,6 +2524,9 @@ async function sendPromptText(rawText) {
         if (Array.isArray(toolResult.skills)) {
           state.data.skills = toolResult.skills;
         }
+        if (Array.isArray(toolResult.presets)) {
+          state.data.presets = toolResult.presets;
+        }
 
         lastMsg.toolEvents[runningIdx] = { ...toolResult, phase: 'done' };
         renderMessages();
@@ -2347,6 +2564,8 @@ async function sendPromptText(rawText) {
     if (state.pendingQuestion) {
       state.pendingQuestion.resolve('');
     }
+    freezeUsage();
+    stopUsageTimer();
     state.streamingChatId = null;
     state.streamPhase = 'idle';
     state.agentStopRequested = false;
@@ -2541,7 +2760,7 @@ function renderSkillsList() {
   const skills = Array.isArray(state.data.skills) ? state.data.skills : [];
   list.innerHTML = '';
   if (!skills.length) {
-    list.innerHTML = '<div class="list-card-sub">Скиллов пока нет. Добавьте ниже или попросите агента через install_skill.</div>';
+    list.innerHTML = '<div class="list-card-sub">Скиллов пока нет. Добавьте ниже или просто киньте агенту ссылку в чат — он сам сохранит .md в папку skills.</div>';
     return;
   }
   for (const sk of skills) {
@@ -3186,11 +3405,15 @@ async function init() {
     if (payload.kind === 'stage') {
       state.streamStage = payload.stage || '';
       renderComposer();
+    } else if (payload.kind === 'usage' && payload.usage) {
+      applyUsage(payload.usage);
     } else if (payload.kind === 'thinking') {
       state.streamTargetThinking += payload.delta || '';
+      markUsageStarted();
       ensureStreamAnimation();
     } else if (payload.kind === 'content') {
       state.streamTargetContent += payload.delta || '';
+      markUsageStarted();
       ensureStreamAnimation();
     }
   });

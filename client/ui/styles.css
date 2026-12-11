@@ -1568,6 +1568,61 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
+/* Контекстное окно и скорость генерации (в шапке, слева от меню чата) */
+.stream-usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+  user-select: none;
+}
+
+.stream-usage .usage-ring {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.stream-usage .usage-ring-track,
+.stream-usage .usage-ring-fill {
+  fill: none;
+  stroke-width: 2.4;
+}
+
+.stream-usage .usage-ring-track {
+  stroke: var(--border-default, rgba(127, 127, 127, 0.25));
+}
+
+.stream-usage .usage-ring-fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-dasharray: 50.265;
+  stroke-dashoffset: 50.265;
+  transition: stroke-dashoffset 0.15s linear;
+}
+
+.stream-usage .usage-context {
+  color: var(--text-secondary, var(--text-muted));
+}
+
+.stream-usage .usage-speed {
+  color: var(--text-secondary, var(--text-muted));
+}
+
+.stream-usage.is-warn .usage-ring-fill {
+  stroke: var(--accent-warn, var(--text-primary));
+}
+
+.stream-usage.is-warn .usage-context {
+  color: var(--accent-warn, var(--text-primary));
+}
+
 .btn-send {
   width: 32px;
   height: 32px;
@@ -1983,16 +2038,77 @@ summary:focus-visible {
   transform: rotate(120deg);
 }
 
-#btn-toggle-search:hover .ico {
-  transform: rotate(-16deg);
-}
-
 #btn-toggle-thinking:hover .ico {
   transform: translateY(-1px);
 }
 
-#btn-toggle-agent:hover .ico {
-  transform: rotate(-10deg);
+#btn-toggle-search:hover .globe-meridians {
+  animation: iconGlobeSpin 560ms var(--ease-ui) forwards;
+}
+
+#btn-toggle-agent .ico path {
+  stroke-dasharray: 42;
+  stroke-dashoffset: 0;
+}
+
+#btn-toggle-agent:hover .ico path {
+  animation: iconDrawBolt 420ms var(--ease-ui) forwards;
+}
+
+#btn-chat-menu:hover .ico circle:nth-child(1) {
+  animation: iconDotWave 420ms 0ms ease forwards;
+}
+
+#btn-chat-menu:hover .ico circle:nth-child(2) {
+  animation: iconDotWave 420ms 60ms ease forwards;
+}
+
+#btn-chat-menu:hover .ico circle:nth-child(3) {
+  animation: iconDotWave 420ms 120ms ease forwards;
+}
+
+#btn-open-accounts .account-chevron path {
+  transition: transform 220ms var(--ease-ui);
+}
+
+#btn-open-accounts:hover .chev-top {
+  transform: translateY(-1.5px);
+}
+
+#btn-open-accounts:hover .chev-bot {
+  transform: translateY(1.5px);
+}
+
+#btn-send .ico {
+  overflow: hidden;
+}
+
+#btn-send:not(:disabled):hover .arrow-grp {
+  animation: iconArrowFly 460ms var(--ease-ui) forwards;
+}
+
+@keyframes iconDrawBolt {
+  0% { stroke-dashoffset: 42; }
+  100% { stroke-dashoffset: 0; }
+}
+
+@keyframes iconGlobeSpin {
+  0% { transform: translateX(0); }
+  49% { transform: translateX(5px); opacity: 0.25; }
+  50% { transform: translateX(-5px); opacity: 0.25; }
+  100% { transform: translateX(0); opacity: 1; }
+}
+
+@keyframes iconDotWave {
+  0%, 100% { transform: translateY(0); }
+  45% { transform: translateY(-2.2px); }
+}
+
+@keyframes iconArrowFly {
+  0% { transform: translateY(0); opacity: 1; }
+  45% { transform: translateY(-10px); opacity: 0; }
+  46% { transform: translateY(10px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
 }
 
 .sidebar-search:focus-within .search-ico {

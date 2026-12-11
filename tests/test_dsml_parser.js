@@ -166,7 +166,7 @@ console.log('несколько вызовов в одном блоке');
   const text = '<|DSML||calls>' +
     '<|DSML||invoke name="read"><|DSML||parameter name="path">a.md</|DSML||parameter></|DSML||invoke>' +
     '<|DSML||invoke name="read"><|DSML||parameter name="path">b.md</|DSML||parameter></|DSML||invoke>' +
-    '<|DSML||invoke name="glob"><|DSML||parameter name="pattern">*.rs</|DSML||parameter></|DSML||invoke>' +
+    '<|DSML||invoke name="read"><|DSML||parameter name="path">*.rs</|DSML||parameter></|DSML||invoke>' +
     '</|DSML||calls>';
 
   const parsed = dsml.parseToolCalls(text, app.ALLOWED_AGENT_TOOLS);

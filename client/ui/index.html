@@ -29,7 +29,7 @@
             <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.3"/><path d="M3.5 13c.7-2 2.4-3 4.5-3s3.8 1 4.5 3"/></svg>
           </span>
           <span id="sidebar-account-label" class="truncate">Выбрать аккаунт</span>
-          <svg class="ico account-chevron" viewBox="0 0 16 16"><path d="m5.5 6.5 2.5-2.5 2.5 2.5M5.5 9.5 8 12l2.5-2.5"/></svg>
+          <svg class="ico account-chevron" viewBox="0 0 16 16"><path class="chev-top" d="m5.5 6.5 2.5-2.5 2.5 2.5"/><path class="chev-bot" d="M5.5 9.5 8 12l2.5-2.5"/></svg>
         </button>
         <button id="btn-toggle-theme" class="btn-icon" title="Переключить тему" aria-label="Переключить тему">
           <span id="theme-icon-wrap" class="theme-icon-wrap" aria-hidden="true">
@@ -49,6 +49,14 @@
           <div id="topbar-chat-title" class="topbar-title truncate" data-tauri-drag-region>Новый чат</div>
         </div>
         <div class="topbar-actions">
+          <div id="stream-usage" class="stream-usage" role="status" aria-live="off" title="Контекстное окно и скорость генерации">
+            <svg class="usage-ring" viewBox="0 0 20 20" aria-hidden="true">
+              <circle class="usage-ring-track" cx="10" cy="10" r="8"></circle>
+              <circle class="usage-ring-fill" cx="10" cy="10" r="8"></circle>
+            </svg>
+            <span class="usage-context">—</span>
+            <span class="usage-speed">—</span>
+          </div>
           <div id="chat-more-picker" class="chat-more-picker">
             <button id="btn-chat-menu" class="btn-icon" type="button" aria-haspopup="menu" aria-expanded="false" title="Стиль и действия чата" aria-label="Меню чата">
               <svg class="ico" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/></svg>
@@ -113,7 +121,14 @@
                   <span>Глубокий анализ</span>
                 </button>
                 <button id="btn-toggle-search" class="btn-toggle" aria-pressed="false" title="Поиск актуальной информации в вебе">
-                  <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.8 1.8 1.8 9.2 0 11M8 2.5c-1.8 1.8-1.8 9.2 0 11"/></svg>
+                  <svg class="ico" viewBox="0 0 16 16">
+                    <defs><clipPath id="globeClip"><circle cx="8" cy="8" r="5.3"/></clipPath></defs>
+                    <circle cx="8" cy="8" r="5.5"/>
+                    <path d="M2.5 8h11"/>
+                    <g class="globe-meridians" clip-path="url(#globeClip)">
+                      <path d="M8 2.5c1.8 1.8 1.8 9.2 0 11M8 2.5c-1.8 1.8-1.8 9.2 0 11"/>
+                    </g>
+                  </svg>
                   <span>Поиск в вебе</span>
                 </button>
                 <button id="btn-toggle-agent" class="btn-toggle" aria-pressed="false" title="Автономный режим с доступом к файлам и терминалу">
@@ -123,7 +138,7 @@
                 <span id="stream-stage" class="stream-stage" role="status"></span>
               </div>
               <button id="btn-send" class="btn-send" title="Отправить (Enter)" aria-label="Отправить">
-                <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="12.5" x2="8" y2="3.5"/><path d="M4.5 7 8 3.5 11.5 7"/></svg>
+                <svg class="ico" viewBox="0 0 16 16"><g class="arrow-grp"><line x1="8" y1="12.5" x2="8" y2="3.5"/><path d="M4.5 7 8 3.5 11.5 7"/></g></svg>
               </button>
             </div>
           </div>
