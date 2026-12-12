@@ -794,9 +794,11 @@ function isSessionExpiredError(text) {
 }
 
 /** Помечает аккаунт как требующий повторного входа. */
-function markAccountExpired(text) {
+function markAccountExpired(text, accountId = null) {
   if (!isSessionExpiredError(text)) return false;
-  const acc = activeAccount();
+  const acc = accountId
+    ? state.accounts.find((item) => item.id === accountId)
+    : activeAccount();
   if (acc) state.expiredAccounts.add(acc.id);
   return true;
 }
@@ -820,19 +822,23 @@ function showBanner(text, options = {}) {
   actions.className = 'list-card-actions';
 
   if (options.login) {
-    const acc = activeAccount();
-    const btn = document.createElement('button');
-    btn.className = 'btn-secondary';
-    btn.textContent = 'Войти заново';
-    btn.onclick = () => runAccountLogin(acc, btn);
-    actions.appendChild(btn);
+    const acc = options.accountId
+      ? state.accounts.find((item) => item.id === options.accountId)
+      : activeAccount();
+    if (acc) {
+      const btn = document.createElement('button');
+      btn.className = 'btn-secondary';
+      btn.textContent = 'Войти заново';
+      btn.onclick = () => runAccountLogin(acc, btn);
+      actions.appendChild(btn);
+    }
   }
 
   if (options.openBrowser) {
     const btn = document.createElement('button');
     btn.className = 'btn-secondary';
     btn.textContent = 'Открыть окно';
-    btn.onclick = () => openBrowserWindow(true);
+    btn.onclick = () => openBrowserWindow(true, options.accountId);
     actions.appendChild(btn);
   }
 
@@ -2637,8 +2643,8 @@ async function sendPromptText(rawText, opts = {}) {
           openCaptchaModal();
         }
         if (resp.result.error) {
-          const expired = markAccountExpired(resp.result.error);
-          showBanner(resp.result.error, { error: true, openBrowser: !resp.result.captcha, login: expired });
+          const expired = markAccountExpired(resp.result.error, chat.accountId);
+          showBanner(resp.result.error, { error: true, openBrowser: !resp.result.captcha, login: expired, accountId: chat.accountId });
           if (expired) renderAccountsModal();
         }
         break;
@@ -2762,7 +2768,7 @@ async function sendPromptText(rawText, opts = {}) {
       syncPlaceholderVisibility();
       autoResizeInput();
     }
-    showBanner(String(err), { error: true, openBrowser: true, login: markAccountExpired(err) });
+    showBanner(String(err), { error: true, openBrowser: true, login: markAccountExpired(err, chat.accountId), accountId: chat.accountId });
   } finally {
     if (state.pendingApproval) {
       state.pendingApproval.resolve('deny');
@@ -2806,11 +2812,14 @@ async function sendMessage() {
   await sendPromptText(input.value);
 }
 
-async function openBrowserWindow(windowed) {
-  const acc = activeAccount();
-  if (!acc) return openAccountsModal();
+async function openBrowserWindow(windowed, accountId = null) {
+  const acc = accountId
+    ? state.accounts.find((item) => item.id === accountId)
+    : activeAccount();
+  if (!acc) return accountId ? showBanner('Аккаунт чата больше не существует.', { error: true }) : openAccountsModal();
   try {
-    state.browserStatus = await invoke('browser_open', { accountId: acc.id, windowed });
+    const status = await invoke('browser_open', { accountId: acc.id, windowed });
+    if (acc.id === state.data.activeAccountId) state.browserStatus = status;
     renderSidebar();
   } catch (err) {
     showBanner(String(err), { error: true });  }
