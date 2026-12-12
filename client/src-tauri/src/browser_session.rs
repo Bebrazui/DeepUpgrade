@@ -2,7 +2,7 @@ use crate::accounts::{self, BrowserSessionState};
 use crate::browsers;
 use crate::cdp::{wait_for_debugger, CdpClient};
 use crate::page_scripts::{
-    self, ALERT_STATE, BINDING, CAPTCHA_STATE, CHAT_TITLE_EXPR, CHAT_URL, CLICK_SEND, CLICK_STOP,
+    self, ALERT_STATE, BINDING, CAPTCHA_STATE, CHAT_TITLE_EXPR, CHAT_URL, CLICK_STOP,
     FIND_INPUT, FOCUS_AND_COUNT, LOGIN_STATE, PAGE_STATE, READ_INPUT,
 };
 use serde::Serialize;
@@ -89,6 +89,8 @@ pub struct SendResult {
     pub captcha: bool,
     pub suspended: bool,
     pub send_failed: bool,
+    pub provider_limited: bool,
+    pub provider_status: Option<u16>,
     pub error: Option<String>,
     /// Счётчики хода: токены, контекст, скорость генерации.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +99,6 @@ pub struct SendResult {
 
 pub struct BrowserSession {
     pub account_id: String,
-    pub browser_name: String,
     pub cdp: Arc<CdpClient>,
     pub session_id: String,
     pub port: u16,
@@ -108,6 +109,8 @@ pub struct BrowserSession {
     in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
     cancel_flag: AtomicBool,
+    challenge_required: AtomicBool,
+    captcha_seen: AtomicBool,
 }
 
 async fn minimize_browser_window(cdp: &Arc<CdpClient>) -> Result<(), String> {
@@ -124,6 +127,22 @@ async fn minimize_browser_window(cdp: &Arc<CdpClient>) -> Result<(), String> {
     .await?;
     Ok(())
 }
+async fn restore_browser_window(cdp: &Arc<CdpClient>) -> Result<(), String> {
+    let window = cdp.send("Browser.getWindowForTarget", json!({}), None).await?;
+    let window_id = window
+        .get("windowId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Chromium did not return a browser window id".to_string())?;
+    cdp.send(
+        "Browser.setWindowBounds",
+        json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }),
+        None,
+    )
+    .await?;
+    cdp.send("Page.bringToFront", json!({}), None).await?;
+    Ok(())
+}
+
 async fn eval_with_options(
     cdp: &Arc<CdpClient>,
     session_id: &str,
@@ -150,21 +169,6 @@ async fn eval_with_options(
 
 async fn eval_on(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Result<Value, String> {
     eval_with_options(cdp, session_id, expression, false).await
-}
-
-async fn eval_on_async(cdp: &Arc<CdpClient>, session_id: &str, expression: &str) -> Result<Value, String> {
-    eval_with_options(cdp, session_id, expression, true).await
-}
-
-fn jitter_u64(salt: u64, span: u64) -> u64 {
-    if span <= 1 {
-        return 0;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    nanos.wrapping_add(salt.wrapping_mul(2654435761)) % span
 }
 
 async fn press_enter_on(cdp: &Arc<CdpClient>, session_id: &str) -> Result<(), String> {
@@ -261,7 +265,10 @@ impl BrowserManager {
                     map.values().cloned().collect()
                 };
                 for sess in candidates {
-                    if sess.windowed || sess.in_flight.load(Ordering::Relaxed) > 0 {
+                    if sess.windowed
+                        || sess.challenge_required.load(Ordering::Relaxed)
+                        || sess.in_flight.load(Ordering::Relaxed) > 0
+                    {
                         continue;
                     }
                     if mgr.captcha_stops.lock().await.contains_key(&sess.account_id) {
@@ -387,6 +394,11 @@ impl BrowserManager {
             if let Some(sess) = existing {
                 let alive = sess.cdp.is_alive() && sess.eval("1").await.is_ok();
                 if alive && (sess.windowed == windowed || (!windowed && sess.windowed)) {
+                    if windowed {
+                        if let Err(error) = restore_browser_window(&sess.cdp).await {
+                            eprintln!("DeepUpgrade: could not restore browser window: {error}");
+                        }
+                    }
                     sess.touch().await;
                     return Ok(sess);
                 }
@@ -417,7 +429,6 @@ impl BrowserManager {
             "--remote-debugging-address=127.0.0.1".to_string(),
             format!("--user-data-dir={}", profile_dir.to_string_lossy()),
             "--profile-directory=Default".to_string(),
-            "--disable-blink-features=AutomationControlled".to_string(),
             "--window-size=1440,900".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -436,7 +447,7 @@ impl BrowserManager {
             "--disable-session-crashed-bubble".to_string(),
         ];
         if !windowed {
-            args.push("--headless=new".to_string());
+            args.push("--start-minimized".to_string());
         }
         args.push("about:blank".to_string());
 
@@ -481,7 +492,7 @@ impl BrowserManager {
             .ok_or_else(|| "DevTools не вернул webSocketDebuggerUrl".to_string())?;
         let cdp = CdpClient::connect(ws_url).await?;
 
-        let setup_res = setup_tab(&cdp, !windowed, &account.browser, windowed).await;
+        let setup_res = setup_tab(&cdp, windowed).await;
         let (target_id, session_id) = match setup_res {
             Ok(pair) => pair,
             Err(e) => {
@@ -512,7 +523,6 @@ impl BrowserManager {
 
         let sess = Arc::new(BrowserSession {
             account_id: account.id.clone(),
-            browser_name: account.browser.clone(),
             cdp,
             session_id,
             port,
@@ -523,6 +533,8 @@ impl BrowserManager {
             in_flight: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
             cancel_flag: AtomicBool::new(false),
+            challenge_required: AtomicBool::new(false),
+            captcha_seen: AtomicBool::new(false),
         });
 
         self.sessions
@@ -590,9 +602,8 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             });
         }
 
-        // Keep the authenticated, headed Chromium process. Reopening the same
-        // profile in headless mode changes its runtime characteristics and can
-        // invalidate risk/session signals. Minimize instead of terminating it.
+        // Keep the authenticated, headed Chromium process. Minimize instead of
+        // switching this account profile into a separate headless runtime.
         if let Err(error) = minimize_browser_window(&sess.cdp).await {
             eprintln!("DeepUpgrade: could not minimize authenticated browser: {error}");
         }
@@ -628,7 +639,11 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             emit_stage("Подключение…");
         }
         let sess = self.open_session(account_id, false).await?;
-        let _guard = sess.send_lock.lock().await;
+        let _guard = sess.send_lock.try_lock().map_err(|_| "A request is already running for this account.".to_string())?;
+        if sess.challenge_required.load(Ordering::Relaxed) {
+            return Err("DeepSeek всё ещё требует CAPTCHA. Завершите проверку в окне приложения перед новой отправкой.".to_string());
+        }
+
         sess.in_flight.fetch_add(1, Ordering::Relaxed);
         sess.cancel_flag.store(false, Ordering::Relaxed);
         sess.touch().await;
@@ -645,6 +660,9 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             app,
         )
         .await;
+        if matches!(&res, Ok(result) if result.captcha) {
+            sess.challenge_required.store(true, Ordering::Relaxed);
+        }
 
         sess.touch().await;
         sess.in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -654,7 +672,7 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
     pub async fn open_fresh_tab(&self, account_id: &str) -> Result<(Arc<BrowserSession>, String, String), String> {
         let sess = self.open_session(account_id, false).await?;
         let (target_id, tab_session_id) =
-            create_fresh_tab(&sess.cdp, !sess.windowed, &sess.browser_name, false).await?;
+            create_fresh_tab(&sess.cdp, false).await?;
         Ok((sess, target_id, tab_session_id))
     }
 
@@ -684,10 +702,8 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             .await
             .insert(account_id.to_string(), Arc::clone(&stop));
 
-        let _ = sess
-            .cdp
-            .send("Page.bringToFront", json!({}), Some(&sess.session_id))
-            .await;
+        // Keep Chromium minimized; the CAPTCHA page is streamed into the
+        // application and receives user input through CDP.
         sess.cdp
             .send(
                 "Page.startScreencast",
@@ -846,7 +862,16 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
                 .cloned()
                 .ok_or_else(|| "Браузер не запущен.".to_string())?
         };
-        sess.eval(CAPTCHA_STATE).await
+        let state = sess.eval(CAPTCHA_STATE).await?;
+        let challenge = state.get("challenge").and_then(Value::as_bool).unwrap_or(false);
+        if challenge {
+            sess.captcha_seen.store(true, Ordering::Relaxed);
+        } else if sess.captcha_seen.swap(false, Ordering::Relaxed) {
+            // Re-enable explicit user sends only after the provider challenge
+            // was observed and then disappeared from the live page.
+            sess.challenge_required.store(false, Ordering::Relaxed);
+        }
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -861,7 +886,10 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
         search: bool,
         app: &AppHandle,
     ) -> Result<SendResult, String> {
-        let _guard = sess.send_lock.lock().await;
+        let _guard = sess.send_lock.try_lock().map_err(|_| "A request is already running for this account.".to_string())?;
+        if sess.challenge_required.load(Ordering::Relaxed) {
+            return Err("DeepSeek всё ещё требует CAPTCHA. Завершите проверку в окне приложения перед новой отправкой.".to_string());
+        }
         sess.cancel_flag.store(false, Ordering::Relaxed);
         sess.in_flight.fetch_add(1, Ordering::Relaxed);
         sess.touch().await;
@@ -877,175 +905,17 @@ pub async fn login_account(&self, account_id: &str) -> Result<bool, String> {
             app,
         )
         .await;
+        if matches!(&res, Ok(result) if result.captcha) {
+            sess.challenge_required.store(true, Ordering::Relaxed);
+        }
         sess.touch().await;
         sess.in_flight.fetch_sub(1, Ordering::Relaxed);
         res
     }
 }
 
-fn browser_brand_display(browser_name: &str) -> &'static str {
-    let low = browser_name.trim().to_ascii_lowercase();
-    if low.contains("edge") {
-        "Microsoft Edge"
-    } else if low.contains("brave") {
-        "Brave"
-    } else if low.contains("vivaldi") {
-        "Vivaldi"
-    } else if low.contains("chromium") {
-        "Chromium"
-    } else {
-        "Google Chrome"
-    }
-}
-
-fn clean_brand_list(list: &Value, brand_name: &str) -> Option<Value> {
-    let arr = list.as_array()?;
-    let mapped: Vec<Value> = arr
-        .iter()
-        .filter_map(|item| {
-            let mut obj = item.as_object()?.clone();
-            if let Some(b) = obj.get("brand").and_then(Value::as_str) {
-                if b.contains("HeadlessChrome") {
-                    obj.insert("brand".to_string(), Value::String(brand_name.to_string()));
-                }
-            }
-            Some(Value::Object(obj))
-        })
-        .collect();
-    if mapped.is_empty() {
-        None
-    } else {
-        Some(Value::Array(mapped))
-    }
-}
-
-async fn apply_stealth_ua(cdp: &Arc<CdpClient>, session_id: &str, target_id: &str, browser_name: &str) {
-    let brand_name = browser_brand_display(browser_name);
-    let fp = eval_on_async(cdp, session_id, page_scripts::BROWSER_FINGERPRINT_EXPR)
-        .await
-        .unwrap_or(Value::Null);
-
-    let raw_ua = fp
-        .get("ua")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| None);
-
-    let clean_ua = match raw_ua {
-        Some(u) => u.replace("HeadlessChrome/", "Chrome/"),
-        None => {
-            let Ok(ver) = cdp.send("Browser.getVersion", json!({}), None).await else {
-                return;
-            };
-            let Some(ua) = ver.get("userAgent").and_then(Value::as_str) else {
-                return;
-            };
-            ua.replace("HeadlessChrome/", "Chrome/")
-        }
-    };
-
-    let accept_lang = fp
-        .get("langs")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("ru-RU,ru,en-US,en");
-
-    let mut params = json!({
-        "userAgent": clean_ua,
-        "acceptLanguage": accept_lang,
-    });
-    if let Some(platform) = fp.get("platform").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        params["platform"] = Value::String(platform.to_string());
-    }
-
-    if let Some(meta) = fp.get("meta").and_then(Value::as_object) {
-        let mut ua_meta = serde_json::Map::new();
-        if let Some(brands) = meta.get("brands").and_then(|v| clean_brand_list(v, brand_name)) {
-            ua_meta.insert("brands".to_string(), brands);
-        }
-        if let Some(full_list) = meta.get("fullVersionList").and_then(|v| clean_brand_list(v, brand_name)) {
-            ua_meta.insert("fullVersionList".to_string(), full_list);
-        }
-        for key in ["fullVersion", "platform", "platformVersion", "architecture", "model", "bitness"] {
-            if let Some(v) = meta.get(key).and_then(Value::as_str) {
-                ua_meta.insert(key.to_string(), Value::String(v.to_string()));
-            }
-        }
-        for key in ["mobile", "wow64"] {
-            if let Some(v) = meta.get(key).and_then(Value::as_bool) {
-                ua_meta.insert(key.to_string(), Value::Bool(v));
-            }
-        }
-        if !ua_meta.is_empty() {
-            params["userAgentMetadata"] = Value::Object(ua_meta);
-        }
-    }
-
-    let _ = cdp
-        .send("Emulation.setUserAgentOverride", params.clone(), Some(session_id))
-        .await;
-    let _ = cdp
-        .send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(session_id))
-        .await;
-
-    // Прокидываем подмену UA и в Web Workers / Service Workers, чтобы в воркерах
-    // (включая PoW и антифрод) не светился `HeadlessChrome/`.
-    let cdp_bg = Arc::clone(cdp);
-    let page_sid = session_id.to_string();
-    let tab_tid = target_id.to_string();
-    let worker_params = params;
-    tauri::async_runtime::spawn(async move {
-        let mut rx = cdp_bg.subscribe();
-        let _ = cdp_bg
-            .send(
-                "Target.setAutoAttach",
-                json!({
-                    "autoAttach": true,
-                    "waitForDebuggerOnStart": false,
-                    "flatten": true,
-                    "filter": [
-                        { "type": "worker", "exclude": false },
-                        { "type": "shared_worker", "exclude": false },
-                        { "type": "service_worker", "exclude": false }
-                    ]
-                }),
-                Some(&page_sid),
-            )
-            .await;
-        loop {
-            let ev = match rx.recv().await {
-                Ok(v) => v,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-            if ev.method == "Target.detachedFromTarget"
-                && ev.params.get("sessionId").and_then(Value::as_str) == Some(page_sid.as_str())
-            {
-                break;
-            }
-            if ev.method == "Target.targetDestroyed"
-                && ev.params.get("targetId").and_then(Value::as_str) == Some(tab_tid.as_str())
-            {
-                break;
-            }
-            if ev.method == "Target.attachedToTarget"
-                && ev.session_id.as_deref() == Some(page_sid.as_str())
-            {
-                if let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) {
-                    let _ = cdp_bg
-                        .send("Emulation.setUserAgentOverride", worker_params.clone(), Some(child_sid))
-                        .await;
-                }
-            }
-        }
-    });
-}
-
 async fn setup_tab(
     cdp: &Arc<CdpClient>,
-    headless: bool,
-    browser_name: &str,
     allow_signed_out: bool,
 ) -> Result<(String, String), String> {
     let targets = cdp.send("Target.getTargets", json!({}), None).await?;
@@ -1080,13 +950,11 @@ async fn setup_tab(
             .to_string()
     };
 
-    prepare_tab_target(cdp, target_id, headless, browser_name, allow_signed_out).await
+    prepare_tab_target(cdp, target_id, allow_signed_out).await
 }
 
 async fn create_fresh_tab(
     cdp: &Arc<CdpClient>,
-    headless: bool,
-    browser_name: &str,
     allow_signed_out: bool,
 ) -> Result<(String, String), String> {
     let created = cdp
@@ -1097,14 +965,12 @@ async fn create_fresh_tab(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?
         .to_string();
-    prepare_tab_target(cdp, target_id, headless, browser_name, allow_signed_out).await
+    prepare_tab_target(cdp, target_id, allow_signed_out).await
 }
 
 async fn prepare_tab_target(
     cdp: &Arc<CdpClient>,
     target_id: String,
-    headless: bool,
-    browser_name: &str,
     allow_signed_out: bool,
 ) -> Result<(String, String), String> {
     let attached = cdp
@@ -1123,9 +989,6 @@ async fn prepare_tab_target(
     cdp.send("Page.enable", json!({}), Some(&session_id)).await?;
     cdp.send("Runtime.enable", json!({}), Some(&session_id)).await?;
     cdp.send("Network.enable", json!({}), Some(&session_id)).await?;
-    if headless {
-        apply_stealth_ua(cdp, &session_id, &target_id, browser_name).await;
-    }
     cdp.send(
         "Runtime.addBinding",
         json!({ "name": BINDING }),
@@ -1235,7 +1098,7 @@ async fn wait_for_composer(
                 if allow_signed_out {
                     // В окне входа это ожидаемое состояние: пользователь должен
                     // увидеть страницу и войти. Ошибкой это считается только
-                    // для headless-сессии, где войти некому.
+                    // для фоновой сессии, где нет интерактивного входа.
                     return Ok(());
                 }
                 return Err(SESSION_EXPIRED_MSG.to_string());
@@ -1431,58 +1294,14 @@ async fn send_on_session(
         return Err("Не удалось сфокусировать поле ввода на странице.".to_string());
     }
 
-    if let Some(rect) = focus.get("rect").and_then(Value::as_object) {
-        let rx = rect.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-        let ry = rect.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-        let rw = rect.get("width").and_then(Value::as_f64).unwrap_or(120.0);
-        let rh = rect.get("height").and_then(Value::as_f64).unwrap_or(32.0);
-        let px = rx + (rw * 0.25).min(140.0) + (jitter_u64(1, 24) as f64);
-        let py = ry + rh * 0.5 + ((jitter_u64(2, 9) as f64) - 4.0);
-        let _ = cdp
-            .send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": px, "y": py, "button": "none", "buttons": 0 }),
-                Some(session_id),
-            )
-            .await;
-        tokio::time::sleep(Duration::from_millis(25 + jitter_u64(3, 35))).await;
-        for (ev, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-            let _ = cdp
-                .send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": ev, "x": px, "y": py, "button": "left", "buttons": buttons, "clickCount": 1 }),
-                    Some(session_id),
-                )
-                .await;
-        }
-        tokio::time::sleep(Duration::from_millis(45 + jitter_u64(4, 55))).await;
-    }
-
-    let char_count = prompt_text.chars().count();
-    if !prompt_text.contains('\n') && char_count <= 120 {
-        let chars: Vec<char> = prompt_text.chars().collect();
-        let mut idx = 0usize;
-        while idx < chars.len() {
-            let step = (2 + jitter_u64(idx as u64 + 5, 4) as usize).min(chars.len() - idx);
-            let piece: String = chars[idx..idx + step].iter().collect();
-            cdp.send("Input.insertText", json!({ "text": piece }), Some(session_id))
-                .await?;
-            idx += step;
-            if idx < chars.len() {
-                tokio::time::sleep(Duration::from_millis(14 + jitter_u64(idx as u64, 24))).await;
-            }
-        }
-    } else {
-        cdp.send("Input.insertText", json!({ "text": prompt_text }), Some(session_id))
-            .await?;
-    }
+    cdp.send("Input.insertText", json!({ "text": prompt_text }), Some(session_id))
+        .await?;
 
     let typed = eval_on(cdp, session_id, READ_INPUT).await.unwrap_or(Value::Null);
     if typed.get("length").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
         let _ = eval_on(cdp, session_id, &page_scripts::set_text_expression(prompt_text)).await;
     }
 
-    tokio::time::sleep(Duration::from_millis(75 + jitter_u64(9, 95))).await;
     let mut events_rx = cdp.subscribe();
     press_enter_on(cdp, session_id).await?;
     emit_stage("Отправка…");
@@ -1497,15 +1316,13 @@ async fn send_on_session(
     let mut generation_started_at: Option<Instant> = None;
     let mut generation_ended_at: Option<Instant> = None;
     let mut tapped = false;
-    let mut completion_request_seen = false;
     let mut finished = false;
     let mut pow_seen = false;
-    let mut clicked_fallback = false;
+    let mut provider_status: Option<u16> = None;
     let mut captured_session_id = target_deepseek_session.map(|s| s.to_string());
 
     let start = Instant::now();
     let mut last_chunk_at = Instant::now();
-    let send_deadline = start + Duration::from_secs(12);
     let total_deadline = start + Duration::from_secs(210);
 
     while !finished && Instant::now() < total_deadline {
@@ -1513,11 +1330,6 @@ async fn send_on_session(
             let _ = eval_on(cdp, session_id, CLICK_STOP).await;
             break;
         }
-        if !tapped && !completion_request_seen && !pow_seen && !clicked_fallback && Instant::now() > send_deadline {
-            clicked_fallback = true;
-            let _ = eval_on(cdp, session_id, CLICK_SEND).await;
-        }
-
         match tokio::time::timeout(Duration::from_millis(120), events_rx.recv()).await {
             Ok(Ok(ev)) => {
                 if ev.session_id.as_deref() != Some(session_id) {
@@ -1530,14 +1342,20 @@ async fn send_on_session(
                         .and_then(|r| r.get("url"))
                         .and_then(|u| u.as_str())
                         .unwrap_or("");
-                    if url.contains("/chat/completion") {
-                        completion_request_seen = true;
-                    }
                     if url.contains("/chat/create_pow_challenge") && !pow_seen {
                         pow_seen = true;
                         emit_stage("Подготовка…");
                     }
                     continue;
+                }
+                if ev.method == "Network.responseReceived" {
+                    let response = ev.params.get("response").unwrap_or(&Value::Null);
+                    let url = response.get("url").and_then(Value::as_str).unwrap_or("");
+                    let status = response.get("status").and_then(Value::as_u64).map(|value| value as u16);
+                    if url.contains("/chat/completion") && matches!(status, Some(403 | 429)) {
+                        provider_status = status;
+                        break;
+                    }
                 }
                 if ev.method == "Runtime.bindingCalled" {
                     let name = ev.params.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -1697,7 +1515,8 @@ async fn send_on_session(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let ok = tapped && !parsed.content.is_empty();
+    let provider_limited = provider_status.is_some();
+    let ok = tapped && !parsed.content.is_empty() && !provider_limited;
     let challenge_required = raw_sse.contains("CHALLENGE_REQUIRED")
         || raw_sse.contains("\"hcaptcha\"")
         || raw_sse.contains("h-captcha");
@@ -1721,10 +1540,12 @@ async fn send_on_session(
         Some("Остановлено пользователем.".to_string())
     } else if suspended {
         Some("Аккаунт заблокирован DeepSeek.".to_string())
+    } else if let Some(status) = provider_status {
+        Some(format!("DeepSeek вернул HTTP {status} для запроса чата. Отправка остановлена; автоматического повтора не будет."))
     } else if signed_out {
         Some(SESSION_EXPIRED_MSG.to_string())
     } else if captcha {
-        Some("DeepSeek требует проверку hCaptcha. Пройдите её в открывшемся окне проверки.".to_string())
+        Some("DeepSeek требует hCaptcha. Пройдите проверку во встроенной панели DeepUpgrade и нажмите «Продолжить».".to_string())
     } else if send_failed {
         Some("Требуется подтверждение в окне браузера. Нажмите «Открыть окно», пройдите проверку и повторите.".to_string())
     } else if modal {
@@ -1738,7 +1559,7 @@ async fn send_on_session(
     write_send_log(
         chat_id,
         &format!(
-            "ok={ok} tapped={tapped} pow={pow_seen} fallback={clicked_fallback} finished={finished} \
+            "ok={ok} tapped={tapped} pow={pow_seen} finished={finished} \
              content={} thinking={} captcha={captcha} modal={modal} \
              suspended={suspended} send_failed={send_failed} signed_out={signed_out} \
              toggles={toggle_state}\nerror={error:?}",
@@ -1756,6 +1577,8 @@ async fn send_on_session(
         captcha,
         suspended,
         send_failed,
+        provider_limited,
+        provider_status,
         error,
         usage: Some(UsageInfo {
             token_usage: parsed.token_usage,
@@ -1777,8 +1600,7 @@ async fn send_on_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_brand_display, clean_brand_list, login_completed};
-    use serde_json::json;
+    use super::login_completed;
 
     #[test]
     fn sign_in_page_is_not_a_successful_login() {
@@ -1793,22 +1615,5 @@ mod tests {
         assert!(login_completed(false, true));
         // Чат без поля ввода (например, модальное окно) — ещё не вход.
         assert!(!login_completed(false, false));
-    }
-
-    #[test]
-    fn cleans_headless_brand_keeping_grease_and_browser() {
-        assert_eq!(browser_brand_display("brave"), "Brave");
-        assert_eq!(browser_brand_display("edge"), "Microsoft Edge");
-        let raw = json!([
-            { "brand": "HeadlessChrome", "version": "131" },
-            { "brand": "Chromium", "version": "131" },
-            { "brand": "Not_A Brand", "version": "24" }
-        ]);
-        let cleaned = clean_brand_list(&raw, "Brave").unwrap();
-        let arr = cleaned.as_array().unwrap();
-        assert_eq!(arr[0]["brand"], "Brave");
-        assert_eq!(arr[1]["brand"], "Chromium");
-        assert_eq!(arr[2]["brand"], "Not_A Brand");
-        assert_eq!(arr[2]["version"], "24");
     }
 }

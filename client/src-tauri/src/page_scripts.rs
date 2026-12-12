@@ -111,38 +111,6 @@ pub fn build_document_start_script(binding: &str) -> String {
     )
 }
 
-pub const BROWSER_FINGERPRINT_EXPR: &str = r#"(async () => {
-  const langs = Array.isArray(navigator.languages) && navigator.languages.length
-    ? navigator.languages.join(',')
-    : (navigator.language || 'ru-RU,ru,en-US,en');
-  const out = {
-    ua: navigator.userAgent || '',
-    platform: navigator.platform || '',
-    langs,
-    meta: null
-  };
-  const uad = navigator.userAgentData;
-  if (uad && typeof uad.getHighEntropyValues === 'function') {
-    try {
-      const hi = await uad.getHighEntropyValues([
-        'architecture', 'bitness', 'fullVersionList', 'model', 'platform', 'platformVersion', 'wow64'
-      ]);
-      out.meta = {
-        brands: Array.isArray(uad.brands) ? uad.brands : [],
-        fullVersionList: Array.isArray(hi.fullVersionList) ? hi.fullVersionList : [],
-        fullVersion: hi.uaFullVersion || '',
-        platform: hi.platform || '',
-        platformVersion: hi.platformVersion || '',
-        architecture: hi.architecture || '',
-        model: hi.model || '',
-        mobile: !!uad.mobile,
-        bitness: hi.bitness || '',
-        wow64: !!hi.wow64
-      };
-    } catch (e) {}
-  }
-  return out;
-})()"#;
 
 pub const FIND_INPUT: &str = r#"(() => {
   const visible = (el) => {
@@ -204,25 +172,6 @@ pub fn set_text_expression(text: &str) -> String {
     )
 }
 
-pub const CLICK_SEND: &str = r#"(() => {
-  const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 4 && r.height > 4; };
-  const enabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-  const composer = document.querySelector('textarea, [contenteditable="true"]');
-  const text = composer ? ('value' in composer ? composer.value : composer.innerText || composer.textContent || '') : '';
-  if (!String(text).trim()) return { clicked: false, reason: 'empty-composer' };
-  const all = Array.from(document.querySelectorAll('button, [role="button"]')).filter(visible);
-  const generating = all.some((el) => /stop|останов|прервать/i.test(
-    (el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '') + ' ' + (el.getAttribute('data-testid') || '')
-  ));
-  if (generating) return { clicked: false, reason: 'already-generating' };
-  const strict = all.filter((el) => /send|отправ|submit/i.test(
-    (el.getAttribute('aria-label') || '') + ' ' + (el.className || '') + ' ' + (el.getAttribute('data-testid') || '')
-  ));
-  const target = strict.find(enabled);
-  if (!target) return { clicked: false, reason: 'send-button-unavailable' };
-  target.click();
-  return { clicked: true };
-})()"#;
 
 pub const CLICK_STOP: &str = r#"(() => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 4 && r.height > 4; };
@@ -236,14 +185,15 @@ pub const CLICK_STOP: &str = r#"(() => {
 })()"#;
 
 pub const ALERT_STATE: &str = r#"(() => {
-  const text = (document.body ? document.body.innerText : '' || '').replace(/\s+/g, ' ');
-  const re = /suspended until|violation of user policies|account has been suspended|заблокирован/i;
-  const match = text.match(/([^.]*(suspended until|violation of user policies|account has been suspended|заблокирован)[^.]*)/i);
   const path = (location.pathname || '');
   const hasComposer = !!document.querySelector('textarea, [contenteditable="true"]');
-  // Считаем разлогином только явную страницу входа. Поле пароля берём в расчёт
-  // лишь тогда, когда поля ввода чата нет — иначе спрятанная форма входа
-  // на авторизованной странице дала бы ложное срабатывание.
+  const notices = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], [aria-live="assertive"], [aria-live="polite"], .ds-alert, .ds-modal'))
+    .filter((el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; })
+    .map((el) => el.innerText || el.textContent || '').join(' ');
+  // Ignore chat history while the composer exists. Old messages can mention a suspension.
+  const text = (hasComposer ? notices : (notices || (document.body ? document.body.innerText : ''))).replace(/\s+/g, ' ');
+  const re = /suspended until|violation of user policies|account has been suspended|заблокирован/i;
+  const match = text.match(/([^.]*(suspended until|violation of user policies|account has been suspended|заблокирован)[^.]*)/i);
   const signedOut = /^\/(sign[_-]?in|login|signup|register)/i.test(path)
     || (!hasComposer && !!document.querySelector('input[type="password"]'));
   return {
@@ -252,12 +202,14 @@ pub const ALERT_STATE: &str = r#"(() => {
     signedOut: signedOut
   };
 })()"#;
-
 pub const PAGE_STATE: &str = r#"(() => {
-  const text = (document.body ? document.body.innerText : '') || '';
   const m = location.pathname.match(/\/s\/([a-zA-Z0-9_-]+)/);
   const path = (location.pathname || '');
   const hasComposer = !!document.querySelector('textarea, [contenteditable="true"]');
+  const notices = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], [aria-live="assertive"], [aria-live="polite"], .ds-alert, .ds-modal'))
+    .filter((el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; })
+    .map((el) => el.innerText || el.textContent || '').join(' ');
+  const text = hasComposer ? notices : (notices || (document.body ? document.body.innerText : ''));
   const signedOut = /^\/(sign[_-]?in|login|signup|register)/i.test(path)
     || (!hasComposer && !!document.querySelector('input[type="password"]'));
   return {
@@ -271,7 +223,6 @@ pub const PAGE_STATE: &str = r#"(() => {
     composer: hasComposer
   };
 })()"#;
-
 pub const CAPTCHA_STATE: &str = r#"(() => {
   const frames = Array.from(document.querySelectorAll(
     'iframe[src*="hcaptcha" i], iframe[title*="hcaptcha" i], iframe[title*="captcha" i]'
@@ -281,7 +232,11 @@ pub const CAPTCHA_STATE: &str = r#"(() => {
     const style = getComputedStyle(el);
     return r.width > 40 && r.height > 20 && style.visibility !== 'hidden' && style.display !== 'none';
   });
-  const text = (document.body ? document.body.innerText : '') || '';
+  const hasComposer = !!document.querySelector('textarea, [contenteditable="true"]');
+  const notices = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], [aria-live="assertive"], [aria-live="polite"], .ds-modal'))
+    .filter((el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; })
+    .map((el) => el.innerText || el.textContent || '').join(' ');
+  const text = hasComposer ? notices : (notices || (document.body ? document.body.innerText : ''));
   const textChallenge = /verify you are human|please verify|are you a robot|подтвердите, что вы человек|я не робот|пройдите проверку/i.test(text);
   return {
     url: location.href,
@@ -291,7 +246,6 @@ pub const CAPTCHA_STATE: &str = r#"(() => {
     challenge: textChallenge || visible.length > 0
   };
 })()"#;
-
 pub const LOGIN_STATE: &str = r#"(() => {
   const path = (location.pathname || '');
   const hasComposer = !!document.querySelector('textarea, [contenteditable="true"]');

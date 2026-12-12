@@ -54,6 +54,7 @@ const state = {
   thinkingAutoClosed: false,
   captchaOpen: false,
   captchaMeta: null,
+  captchaAccountId: null,
   captchaPollTimer: null,
   captchaSeen: false,
   captchaMoveAt: 0,
@@ -2640,11 +2641,11 @@ async function sendPromptText(rawText, opts = {}) {
           autoResizeInput();
         }
         if (resp.result.captcha) {
-          openCaptchaModal();
+          openCaptchaModal(chat.accountId);
         }
         if (resp.result.error) {
           const expired = markAccountExpired(resp.result.error, chat.accountId);
-          showBanner(resp.result.error, { error: true, openBrowser: !resp.result.captcha, login: expired, accountId: chat.accountId });
+          showBanner(resp.result.error, { error: true, openBrowser: !resp.result.captcha && !resp.result.providerLimited, login: expired, accountId: chat.accountId });
           if (expired) renderAccountsModal();
         }
         break;
@@ -2768,7 +2769,10 @@ async function sendPromptText(rawText, opts = {}) {
       syncPlaceholderVisibility();
       autoResizeInput();
     }
-    showBanner(String(err), { error: true, openBrowser: true, login: markAccountExpired(err, chat.accountId), accountId: chat.accountId });
+    const errorText = String(err);
+    const captchaRequired = /captcha|verification required/i.test(errorText);
+    if (captchaRequired) openCaptchaModal(chat.accountId);
+    showBanner(errorText, { error: true, openBrowser: !captchaRequired, login: markAccountExpired(errorText, chat.accountId), accountId: chat.accountId });
   } finally {
     if (state.pendingApproval) {
       state.pendingApproval.resolve('deny');
@@ -3075,24 +3079,6 @@ function autoResizeInput() {
   ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
 }
 
-let warmupInFlight = false;
-function maybeWarmup() {
-  const acc = activeAccount();
-  if (!acc || !acc.hasProfile) return;
-  if (warmupInFlight || state.browserStatus?.running) return;
-  warmupInFlight = true;
-  invoke('browser_warmup', { accountId: acc.id })
-    .then((st) => {
-      if (st && st.accountId === state.data.activeAccountId) {
-        state.browserStatus = st;
-        renderSidebar();
-      }
-    })
-    .catch(() => {})
-    .finally(() => {
-      warmupInFlight = false;
-    });
-}
 
 function wireEvents() {
   const appWin = window.__TAURI__?.window?.getCurrentWindow?.();
@@ -3134,9 +3120,7 @@ function wireEvents() {
   el('prompt-input').addEventListener('input', () => {
     syncPlaceholderVisibility();
     autoResizeInput();
-    maybeWarmup();
   });
-  el('prompt-input').addEventListener('focus', maybeWarmup);
   el('prompt-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -3425,9 +3409,9 @@ function wireEvents() {
 }
 
 function captchaSend(event) {
-  const acc = activeAccount();
-  if (!acc) return;
-  invoke('captcha_input', { accountId: acc.id, event }).catch(() => {});
+  const accountId = state.captchaAccountId;
+  if (!accountId) return;
+  invoke('captcha_input', { accountId, event }).catch(() => {});
 }
 
 function captchaPoint(ev) {
@@ -3486,39 +3470,56 @@ function captchaVk(key) {
 function startCaptchaPolling() {
   if (state.captchaPollTimer) clearInterval(state.captchaPollTimer);
   state.captchaPollTimer = setInterval(async () => {
-    if (!state.captchaOpen) return;
-    const acc = activeAccount();
+    if (!state.captchaOpen || !state.captchaAccountId) return;
+    const accountId = state.captchaAccountId;
+    const acc = state.accounts.find((item) => item.id === accountId);
     if (!acc) return;
     try {
-      const st = await invoke('captcha_status', { accountId: acc.id });
-      if (!state.captchaOpen || !st) return;
+      const st = await invoke('captcha_status', { accountId });
+      if (!state.captchaOpen || state.captchaAccountId !== accountId || !st) return;
       if (st.challenge) {
         state.captchaSeen = true;
         el('captcha-status').textContent = 'Пройдите проверку в окне выше.';
+        el('btn-captcha-done').disabled = true;
       } else if (state.captchaSeen) {
-        el('captcha-status').textContent = 'Проверка пройдена. Нажмите «Готово» и отправьте запрос снова.';
+        el('captcha-status').textContent = 'Проверка пройдена. Нажмите «Продолжить», затем отправьте запрос ещё раз.';
         el('btn-captcha-done').textContent = 'Продолжить';
+        el('btn-captcha-done').disabled = false;
       }
     } catch {
-      /* браузер мог остановиться — оставляем текущий статус */
+      // Keep the current status if the browser is temporarily unavailable.
     }
   }, 2000);
 }
 
-function openCaptchaModal() {
+function openCaptchaModal(accountId = null) {
   const modal = el('modal-captcha');
   if (!modal) return;
-  const wasOpen = state.captchaOpen;
+  const targetAccountId = accountId || activeAccount()?.id || null;
+  const acc = state.accounts.find((item) => item.id === targetAccountId);
+  if (!acc) return;
+
+  const previousAccountId = state.captchaAccountId;
+  const alreadyOpenForAccount = state.captchaOpen && previousAccountId === targetAccountId;
+  if (state.captchaOpen && previousAccountId && previousAccountId !== targetAccountId) {
+    invoke('captcha_view_stop', { accountId: previousAccountId }).catch(() => {});
+  }
+
   state.captchaOpen = true;
-  state.captchaSeen = false;
-  state.captchaMeta = null;
+  state.captchaAccountId = targetAccountId;
+  if (!alreadyOpenForAccount) {
+    state.captchaSeen = false;
+    state.captchaMeta = null;
+  }
+
   modal.classList.remove('hidden');
   el('captcha-placeholder').classList.remove('hidden');
-  el('captcha-status').textContent = 'Подключение к окну проверки…';
-  el('btn-captcha-done').textContent = 'Готово';
-  const acc = activeAccount();
-  if (acc && !wasOpen) {
-    invoke('captcha_view_start', { accountId: acc.id }).catch((err) => {
+  el('captcha-status').textContent = 'Подключение к проверке…';
+  el('btn-captcha-done').textContent = state.captchaSeen ? 'Продолжить' : 'Готово';
+  el('btn-captcha-done').disabled = !state.captchaSeen;
+
+  if (!alreadyOpenForAccount) {
+    invoke('captcha_view_start', { accountId: targetAccountId }).catch((err) => {
       el('captcha-status').textContent = String(err);
     });
   }
@@ -3537,8 +3538,10 @@ function closeCaptchaModal() {
   const img = el('captcha-frame');
   if (img) img.removeAttribute('src');
   el('captcha-placeholder').classList.remove('hidden');
-  const acc = activeAccount();
-  if (acc) invoke('captcha_view_stop', { accountId: acc.id }).catch(() => {});
+  const accountId = state.captchaAccountId;
+  state.captchaAccountId = null;
+  if (accountId) invoke('captcha_view_stop', { accountId }).catch(() => {});
+  el('btn-captcha-done').disabled = false;
   setTimeout(() => el('prompt-input')?.focus(), 60);
 }
 
@@ -3747,8 +3750,9 @@ async function init() {
     el('captcha-status').textContent = 'Окно проверки остановлено.';
   });
 
-  await listen('chat:captcha', () => {
-    openCaptchaModal();
+  await listen('chat:captcha', ({ payload }) => {
+    const chat = state.data.chats.find((item) => item.id === payload?.chatId);
+    openCaptchaModal(chat?.accountId || activeAccount()?.id || null);
   });
 
   const boot = await invoke('app_bootstrap');
@@ -3759,7 +3763,6 @@ async function init() {
     if (c.workspaceDir) rememberWorkspace(c.workspaceDir);
   }
   renderAll();
-  maybeWarmup();
   hideSplash();
 
   setInterval(() => {

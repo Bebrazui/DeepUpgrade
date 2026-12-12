@@ -172,21 +172,6 @@ async fn browser_open(
     Ok(state.browser.status(&account_id).await)
 }
 
-#[tauri::command]
-async fn browser_warmup(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    account_id: String,
-) -> Result<BrowserStatusPayload, String> {
-    let acc = accounts::read_account(&account_id);
-    if !acc.map(|a| a.has_profile).unwrap_or(false) {
-        return Ok(state.browser.status(&account_id).await);
-    }
-    state.browser.open_session(&account_id, false).await?;
-    let st = state.browser.status(&account_id).await;
-    let _ = app.emit("browser:status", st.clone());
-    Ok(st)
-}
 
 #[tauri::command]
 async fn browser_stop(
@@ -1306,7 +1291,6 @@ pub fn run() {
             remove_account,
             set_active_account,
             browser_open,
-            browser_warmup,
             browser_stop,
             browser_status,
             captcha_view_start,
